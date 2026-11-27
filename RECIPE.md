@@ -22,7 +22,7 @@ Inside any Herdr split pane or dedicated tab, you see a full visual Chat UI conn
 - Continuously tracks terminal stream and history via `hc read <terminal> --lines 200 --json`, caching complete scrollback snapshots so history is preserved while `hc read` returns partial screen snapshots during `working` states.
 - Automatically parses turns from Claude Code, Antigravity, OpenCode, Codex, and Aider into User, Thought, Tool / Tool-Group, and Assistant messages while stripping TUI chrome.
 - Sending a message delivers text directly to the agent's interactive session via `hc send <terminal> <text>`, then refreshes the feed.
-- Clicking an approval button sends the appropriate key (`enter`, `esc`) via `hc keys` or choice (`y`, `n`) via `hc send`.
+- Selection menus show the live terminal choices above the composer. Clicking one rechecks the menu and sends navigation and confirmation keys via `hc keys`.
 - Works side-by-side with the raw terminal pane or as a standalone tab in the space.
 
 ## Built from
