@@ -94,13 +94,16 @@ export function screenAwaitsChoice(text) {
  * "No, exit", so its choices must come from the screen, not guessed keys.
  * Antigravity marks its highlight with `>`; to tell a menu from an old user
  * turn (`> question` plus indented lines), at most a short footer may follow.
- * The heading is the dialog text between the last rule line and the options.
+ * The heading is the dialog text after a trust heading or the last rule line.
  * @param {string} text terminal screen text
- * @returns {{ title: string, body: string[], options: { label: string }[], selected: number } | null}
+ * @param {{requireConfirmation?: boolean}} [settings] Require a keyboard hint when status is inconclusive.
+ * @returns {{ title: string, body: string[], options: { label: string }[], selected: number, confirmed: boolean, start: number } | null}
  */
-export function parseScreenChoice(text) {
+export function parseScreenChoice(text, { requireConfirmation = false } = {}) {
   // The menu sits in the last 40 lines; its heading at most 14 above that.
-  const lines = tailLines(text, 80).map((line) => {
+  const screen = stripAnsi(text).trimEnd().split("\n");
+  const offset = Math.max(0, screen.length - 80);
+  const lines = screen.slice(offset).map((line) => {
     const start = line.replace(/^\s*[│┃]\s?/, "").trimEnd();
     return /[│┃]$/.test(start) ? start.slice(0, -1).trimEnd() : start;
   });
@@ -132,10 +135,27 @@ export function parseScreenChoice(text) {
       if (label) options.push({ label });
     }
     if (options.length < 2) return null;
-    if (lines.slice(last + 1).filter((line) => line.trim()).length > 4) return null;
+    const footer = lines.slice(last + 1).filter((line) => line.trim());
+    if (footer.length > 4) return null;
+    const confirmed = footer.some((line) =>
+      /\benter\s+(?:to\s+)?(?:continue|confirm|select|submit|accept)\b/i.test(line) &&
+      /(?:\besc\b|\bnavigate\b|[↑↓])/.test(line.toLowerCase())
+    );
+    if (requireConfirmation && !confirmed) return null;
     // A line that follows a long one is its soft wrap; others start a new row.
     let top = first;
-    while (top > 0 && first - top < 14 && !isRule(lines[top - 1])) top--;
+    let dialogStart = first;
+    while (top > 0 && first - top < 14 && !marker.test(lines[top - 1])) {
+      if (isRule(lines[top - 1])) {
+        dialogStart = top;
+        break;
+      }
+      top--;
+      if (/^\s*(?:Folder access|Accessing workspace:)\s*$/.test(lines[top])) {
+        dialogStart = top;
+        break;
+      }
+    }
     const head = [];
     let prevLong = false;
     for (let k = top; k < first; k++) {
@@ -148,7 +168,7 @@ export function parseScreenChoice(text) {
       else head.push(line);
       prevLong = line.length >= 70;
     }
-    return { title: head[0] || "", body: head.slice(1, 5), options, selected };
+    return { title: head[0] || "", body: head.slice(1, 5), options, selected, confirmed, start: offset + dialogStart };
   }
   return null;
 }
@@ -291,6 +311,8 @@ function stripBottomChrome(lines) {
 export function parseConversation(rawText) {
   const clean = stripAnsi(rawText);
   let rawLines = clean.split("\n");
+  const choice = parseScreenChoice(clean, { requireConfirmation: true });
+  if (choice) rawLines = rawLines.slice(0, choice.start);
   const quota = terminalQuotaFailure(clean);
   if (quota) rawLines = rawLines.slice(0, quota.start);
 

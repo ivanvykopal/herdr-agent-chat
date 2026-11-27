@@ -702,6 +702,7 @@ export default class AgentChat extends View {
     }
     this.setBlocks(cachedBlocks);
     this.rawText = this.rawHistoryCache.get(address) || "";
+    this._liveScreen = null;
     this._transcriptQuota = null;
     this._screenAt = 0;
     this._readFor = cachedBlocks.length > 0 ? address : null;
@@ -729,14 +730,14 @@ export default class AgentChat extends View {
   primeScreenModel(cx) {
     if (checking() || this.demo || !this.terminal) return;
     const terminal = this.terminal;
+    const switchGen = this._switchGen;
     const app = agentApp(findAgent(terminal));
     if (app) this.refreshModels(cx);
     cx.spawn(async (cx) => {
       try {
-        const res = await hc(["read", terminal, "--lines", app === "claude-code" ? "60" : "0", "--json"]);
-        if (this.terminal !== terminal || res.code !== 0 || !res.stdout) return;
-        const text = JSON.parse(res.stdout)?.text || "";
-        if (!text) return;
+        const text = await this.readLiveScreen(terminal);
+        if (this.terminal !== terminal || this._switchGen !== switchGen || text === null) return;
+        this.recordLiveScreen(text, cx);
         this._screenAt = Date.now();
         if (app === "codex") {
           if (this.codexModelScreen?.terminal !== terminal || text !== this.codexModelScreen.text) {
@@ -749,6 +750,20 @@ export default class AgentChat extends View {
         }
       } catch (_e) {}
     });
+  }
+
+  /** Reads the visible screen without fetching scrollback or sending keys. */
+  async readLiveScreen(terminal) {
+    const res = await hc(["read", terminal, "--lines", "0", "--json"]);
+    if (res.code !== 0 || !res.stdout) return null;
+    return JSON.parse(res.stdout)?.text || "";
+  }
+
+  /** Tracks menus from the visible screen independently of transcript and model readers. */
+  recordLiveScreen(text, cx) {
+    if (this._liveScreen?.text === text) return;
+    this._liveScreen = { text, choice: parseScreenChoice(text) };
+    cx.notify();
   }
 
   /**
@@ -800,6 +815,7 @@ export default class AgentChat extends View {
     await this.update(cx);
   }
 
+  /** Refreshes the conversation and the connected terminal's interactive state. */
   async update(cx) {
     if (this.demo) return;
     const now = Date.now();
@@ -818,6 +834,7 @@ export default class AgentChat extends View {
         this.rawHistoryCache.delete(this.terminal);
         this.transcriptCache.delete(this.terminal);
         this.rawText = "";
+        this._liveScreen = null;
         this._screenAt = 0;
         this._transcriptQuota = null;
         this.transcript = null;
@@ -831,13 +848,19 @@ export default class AgentChat extends View {
         return;
       }
 
-      const res = await hc(["read", this.terminal, "--lines", String(this._cliLines ?? 0), "--json"]);
+      const historyLines = this._cliLines ?? 0;
+      const res = await hc(["read", this.terminal, "--lines", String(historyLines), "--json"]);
       if (gen !== this._generation) return;
       if (res.code !== 0 || !res.stdout) return;
       const data = JSON.parse(res.stdout);
+      const screen = historyLines ? await this.readLiveScreen(this.terminal) : data.text || "";
+      if (gen !== this._generation) return;
+      if (screen !== null) this.recordLiveScreen(screen, cx);
       const liveAgent = findAgent(this.terminal);
       const reportedStatus = data.why || liveAgent?.status || "idle";
-      const newStatus = reportedStatus === "blocked" && terminalQuotaFailure(data.text)
+      const newStatus = this._liveScreen?.choice?.confirmed
+        ? "blocked"
+        : reportedStatus === "blocked" && terminalQuotaFailure(data.text)
         ? "error"
         : reportedStatus;
       if (this._lastText === data.text && this.status === newStatus) return;
@@ -847,18 +870,18 @@ export default class AgentChat extends View {
       this.rawText = data.text || "";
       this.rawHistoryCache.set(this.terminal, this.rawText);
 
-      // A startup menu (Codex folder trust) is not conversation: with no history
-      // yet, keep the feed empty and let the choice card offer the options.
-      const startupMenu = !this.historyCache.get(this.terminal)?.length && newStatus !== "working" && parseScreenChoice(data.text);
+      // Some startup menus have no keyboard footer. Keep their content out of an empty feed too.
+      const cached = this.historyCache.get(this.terminal) || [];
+      const choice = this.screenChoice();
+      const startupMenu = cached.length === 0 && choice && !choice.confirmed;
       const parsed = startupMenu ? [] : parseConversation(data.text);
       let blocks;
-      if (data.complete === true) {
+      if (data.complete === true && !(choice && parsed.length === 0)) {
         blocks = parsed;
         this.historyCache.set(this.terminal, parsed);
       } else {
         // While working, `hc read` returns only the screen (complete: false).
         // Keep the cached earlier turns above the live screen turns.
-        const cached = this.historyCache.get(this.terminal) || [];
         blocks = spliceHistory(cached, parsed);
         if (cached.length === 0) {
           this.historyCache.set(this.terminal, parsed);
@@ -882,7 +905,7 @@ export default class AgentChat extends View {
   }
 
   /**
-   * Reads a Claude Code or OpenCode terminal from the agent's own session store.
+   * Reads the agent's session store and polls the visible terminal for interactive prompts.
    * @param {any} cx
    * @param {number} [gen]
    * @returns {Promise<boolean>} false when the terminal has no transcript, so
@@ -912,11 +935,47 @@ export default class AgentChat extends View {
     }
     let result = await this.transcript.refresh((live?.status || "idle") === "working");
     if (gen !== undefined && gen !== this._generation) return true;
+    const ownsFeed = this._feedSource === `transcript:${this.terminal}`;
+    if (!result && !ownsFeed) return false;
+
+    const isCodex = this.transcript instanceof CodexTranscript;
+    const isAntigravity = this.transcript instanceof AntigravityTranscript;
+    // The transcript may have no entry for a dialog, even if it already knows the model.
+    const now = Date.now();
+    if (!this._screenAt || now - this._screenAt > 1000) {
+      this._screenAt = now;
+      const terminal = this.terminal;
+      const text = await this.readLiveScreen(terminal);
+      if (gen !== undefined && gen !== this._generation) return true;
+      if (text !== null) {
+        this.recordLiveScreen(text, cx);
+        if (isCodex) {
+          if (!this.codexSwitching && text !== this.currentCodexScreen()) {
+            this.codexModelScreen = { terminal, text };
+            cx.notify();
+          }
+        } else if (text !== this.rawText) {
+          this.rawText = text;
+          cx.notify();
+        }
+      }
+    }
+
+    const reportedStatus = findAgent(this.terminal)?.status || "idle";
+    const screenText = this._liveScreen?.text || "";
+    const quota = (isAntigravity || isCodex) && reportedStatus !== "working"
+      ? terminalQuotaFailure(screenText)
+      : null;
+    const nextStatus = this._liveScreen?.choice?.confirmed
+      ? "blocked"
+      : quota && reportedStatus === "blocked" ? "error" : reportedStatus;
     if (!result) {
-      // One failed read (the store busy while the agent writes a switch) is
-      // not "no transcript": once this reader has drawn the feed, keep it
-      // rather than flash the parsed screen into the conversation.
-      return this._feedSource === `transcript:${this.terminal}`;
+      // A temporarily busy store still owns the feed. The terminal's status remains live.
+      if (nextStatus !== this.status) {
+        this.status = nextStatus;
+        cx.notify();
+      }
+      return true;
     }
 
     // If the initial tail does not yet fill approximately one screen of
@@ -937,28 +996,6 @@ export default class AgentChat extends View {
         loads++;
         if (!earlier?.changed || !Array.isArray(earlier.blocks)) break;
         result = { blocks: earlier.blocks, changed: true };
-      }
-    }
-
-    // Codex and Antigravity can change their model and effort between transcript turns.
-    const isCodex = this.transcript instanceof CodexTranscript;
-    const isAntigravity = this.transcript instanceof AntigravityTranscript;
-    if ((!this.transcript.model || isCodex || isAntigravity) && !this.codexSwitching) {
-      const now = Date.now();
-      if (!this._screenAt || now - this._screenAt > 3000) {
-        this._screenAt = now;
-        const res = await hc(["read", this.terminal, "--lines", isCodex || isAntigravity ? "0" : "60", "--json"]);
-        if (gen !== undefined && gen !== this._generation) return true;
-        if (res.code === 0 && res.stdout) {
-          const text = JSON.parse(res.stdout)?.text || "";
-          if (isCodex && (this.codexModelScreen?.terminal !== this.terminal || text !== this.codexModelScreen.text)) {
-            this.codexModelScreen = { terminal: this.terminal, text };
-            cx.notify();
-          } else if (!isCodex && text !== this.rawText) {
-            this.rawText = text;
-            cx.notify();
-          }
-        }
       }
     }
 
@@ -983,22 +1020,11 @@ export default class AgentChat extends View {
     const switchNoticeChanged =
       (isAntigravity || isCodex || isFreshOpenCode) && this.trackScreenSwitch(result.blocks, screenSeen);
 
-    const reportedStatus = findAgent(this.terminal)?.status || "idle";
-    const screenText = isCodex
-      ? this.codexModelScreen?.terminal === this.terminal ? this.codexModelScreen.text : ""
-      : this.rawText;
-    const quota = (isAntigravity || isCodex) && reportedStatus !== "working"
-      ? terminalQuotaFailure(screenText)
-      : null;
-    // A quota failure can appear only on the screen, before the transcript
-    // or the agent status reflects it.
-    const nextStatus = quota && reportedStatus === "blocked" ? "error" : reportedStatus;
     const quotaText = quota?.text ?? null;
     const quotaChanged = quotaText !== this._transcriptQuota;
     this._transcriptQuota = quotaText;
     // After a screen fallback drew the feed, the unchanged transcript must
     // still replace it.
-    const ownsFeed = this._feedSource === `transcript:${this.terminal}`;
     if (!result.changed && !first && ownsFeed && !quotaChanged && !switchNoticeChanged && nextStatus === this.status) {
       return true;
     }
@@ -1555,7 +1581,7 @@ export default class AgentChat extends View {
 
   /** Forwards a non-text paste (an image) to the agent as Ctrl+V and marks its position in the input. */
   pasteImage(cx) {
-    if (!this.terminal) return;
+    if (!this.terminal || this.screenChoice()) return;
     cx.spawn(async (cx) => {
       try {
         await hcOrThrow(["keys", this.terminal, "ctrl+v"]);
@@ -1697,7 +1723,7 @@ export default class AgentChat extends View {
   sendQueuedNow(index, cx) {
     const terminal = this.terminal;
     const queue = this.currentQueue();
-    if (!terminal || index < 0 || index >= queue.length) return;
+    if (!terminal || this.screenChoice() || index < 0 || index >= queue.length) return;
     const [text] = queue.splice(index, 1);
     const steerEntry = this.status === "working" ? this.addPendingSteer(terminal, text) : null;
     cx.notify();
@@ -1722,6 +1748,7 @@ export default class AgentChat extends View {
   /** Dispatches the next queued message once the agent is ready for another turn. */
   drainQueue(cx) {
     if (this._drainingQueue || this.demo || !this.terminal) return;
+    if (this.screenChoice()) return;
     if (this.status === "working" || this.status === "blocked" || this.status === "error") return;
     const terminal = this.terminal;
     const queue = this.messageQueues.get(terminal);
@@ -1747,7 +1774,7 @@ export default class AgentChat extends View {
   /** Sends the composer input or attached images to the agent terminal, or queues while working. */
   send(cx) {
     const val = (this.input.value() || "").trim();
-    if (this.demo || !this.terminal || (!val && !this.attached)) return;
+    if (this.demo || !this.terminal || this.screenChoice() || (!val && !this.attached)) return;
     if (this.status === "working" && this.sendMode === "queue" && val && !this.attached) {
       let queue = this.messageQueues.get(this.terminal);
       if (!queue) {
@@ -2144,8 +2171,9 @@ export default class AgentChat extends View {
    * @param {any} t theme
    * @param {{ title: string, body: string[], options: { label: string, description?: string }[], selected: number }} choice
    * @param {Function} btn button factory from renderPendingApprovalActions
+   * @param {{onChoose: Function, onCancel: Function}} actions
    */
-  renderChoiceCard(t, choice, btn) {
+  renderChoiceCard(t, choice, btn, { onChoose, onCancel }) {
     const { title, body, options, selected } = choice;
     return v_flex()
       .id("pending-question-card")
@@ -2199,11 +2227,7 @@ export default class AgentChat extends View {
                 .border_color(idx === selected ? t.blocked : t.border)
                 .cursor_pointer()
                 .hover((s) => s.bg(t.hover))
-                .on_click((_e, cx) => {
-                  const step = idx - selected;
-                  const keys = [...Array(Math.abs(step)).fill(step > 0 ? "down" : "up"), "enter"];
-                  this.sendKeys(keys, cx);
-                })
+                .on_click((_e, cx) => onChoose(idx, cx))
                 .child(
                   div()
                     .text_size(12.5)
@@ -2221,21 +2245,53 @@ export default class AgentChat extends View {
         h_flex()
           .items_center()
           .justify_end()
-          .child(btn("act-cancel", "Cancel (Esc)", (cx) => this.sendKey("esc", cx)))
+          .child(btn("act-cancel", "Cancel (Esc)", onCancel))
       );
   }
 
   /**
-   * The selection menu on the agent's screen, or null. Blocked agents always
-   * get it; before any conversation it is shown regardless of status, since
-   * Codex reports no status at its folder-trust prompt.
+   * Gets the visible selection menu. Keyboard hints can establish that a
+   * dialog is active even before the agent reports a blocked status.
    * @returns {ReturnType<typeof parseScreenChoice>}
    */
   screenChoice() {
-    if (this.status === "working") return null;
-    if (this.status !== "blocked" && this.blocks.length > 0) return null;
-    const codexScreen = this.codexModelScreen?.terminal === this.terminal ? this.codexModelScreen.text : "";
-    return parseScreenChoice(this.rawText) || (codexScreen ? parseScreenChoice(codexScreen) : null);
+    const choice = this._liveScreen?.choice ?? null;
+    if (choice?.confirmed || this.status === "blocked") return choice;
+    return this.status !== "working" && this.blocks.length === 0 ? choice : null;
+  }
+
+  /** Rechecks the menu and its highlight before acting on a rendered choice. */
+  respondToScreenChoice(terminal, choice, index, cx) {
+    if (!terminal || terminal !== this.terminal || this._choiceSending) return;
+    const switchGen = this._switchGen;
+    this._choiceSending = true;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await this.readLiveScreen(terminal);
+        if (terminal !== this.terminal || switchGen !== this._switchGen) return;
+        if (text === null) throw new Error("Could not read the agent's current prompt.");
+        this.recordLiveScreen(text, cx);
+        const current = this.screenChoice();
+        if (!current || current.title !== choice.title ||
+            current.body.join("\n") !== choice.body.join("\n") ||
+            current.options.length !== choice.options.length ||
+            current.options.some((option, i) => option.label !== choice.options[i].label)) return;
+
+        if (index === null) {
+          await hcOrThrow(["keys", terminal, "esc"]);
+        } else {
+          const step = index - current.selected;
+          const keys = [...Array(Math.abs(step)).fill(step > 0 ? "down" : "up"), "enter"];
+          await hcOrThrow(["keys", terminal, ...keys]);
+        }
+      } catch (err) {
+        this.flashNotice(err, cx);
+      } finally {
+        this._choiceSending = false;
+        this._screenAt = 0;
+        await this.update(cx);
+      }
+    });
   }
 
   /**
@@ -2265,18 +2321,25 @@ export default class AgentChat extends View {
         .on_click((_e, cx) => onClick(cx))
         .child(label);
 
-    const pendingQ = this.pendingQuestion();
-    if (pendingQ) {
-      return this.renderChoiceCard(t, { title: pendingQ.question, body: [], options: pendingQ.options, selected: 0 }, btn);
+    if (screenChoice) {
+      const terminal = this.terminal;
+      return this.renderChoiceCard(t, screenChoice, btn, {
+        onChoose: (index, cx) => this.respondToScreenChoice(terminal, screenChoice, index, cx),
+        onCancel: (cx) => this.respondToScreenChoice(terminal, screenChoice, null, cx),
+      });
     }
 
-    // A selection menu on screen (folder trust, permission dialogs): offer its
-    // real options, since the highlighted default may be "No, exit".
-    if (screenChoice) return this.renderChoiceCard(t, screenChoice, btn);
+    const pendingQ = this.pendingQuestion();
+    if (pendingQ) {
+      return this.renderChoiceCard(t, { title: pendingQ.question, body: [], options: pendingQ.options, selected: 0 }, btn, {
+        onChoose: (index, cx) => this.sendKeys([...Array(index).fill("down"), "enter"], cx),
+        onCancel: (cx) => this.sendKey("esc", cx),
+      });
+    }
 
     // Blocked at an idle composer: the agent asked a question in prose and
     // wants a typed reply, so approval keys would do nothing useful.
-    if (!screenAwaitsChoice(this.rawText)) {
+    if (!screenAwaitsChoice(this._liveScreen?.text)) {
       return h_flex()
         .id("pending-reply-hint")
         .w_full()
@@ -4452,7 +4515,7 @@ export default class AgentChat extends View {
    */
   renderComposer(t, cx) {
     const rawVal = this.input.value() || "";
-    const hasText = Boolean(rawVal.trim()) || this.attached > 0;
+    const hasText = !this.screenChoice() && (Boolean(rawVal.trim()) || this.attached > 0);
     const working = this.status === "working";
 
     const approvalCard = this.renderPendingApprovalActions(t, cx);

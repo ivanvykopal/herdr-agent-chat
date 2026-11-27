@@ -301,6 +301,32 @@ assert.strictEqual(
   assert.equal(c.title, "Folder access");
   assert.deepEqual(c.options.map((o) => o.label), ["Trust and continue", "Back to Agent Command Center"]);
 
+  // The live Codex dialog can follow existing terminal history in the same pane.
+  const history = "› Show my current branch\n\nOn branch main.";
+  const liveTrust = [
+    history,
+    "",
+    "  Folder access",
+    "  /tmp/new-folder",
+    "",
+    "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.",
+    "  Folder settings can run code automatically, even without a model request.",
+    "",
+    "  1. Trust and continue",
+    "› 2. Back to Agent Command Center",
+    "",
+    "  enter continue · esc back",
+  ].join("\n");
+  assert.equal(parseScreenChoice(liveTrust).title, "Folder access");
+  assert.equal(parseScreenChoice(liveTrust).selected, 1);
+  assert.deepEqual(parseConversation(liveTrust), parseConversation(history));
+  assert.equal(parseScreenChoice(liveTrust + "\n\n› Ask Codex to do anything"), null);
+
+  // Confirmed keyboard menus are provider-independent. Ordinary wrapped prose
+  // at the bottom of a screen is not enough evidence to override agent status.
+  assert.ok(parseScreenChoice(agy, { requireConfirmation: true }));
+  assert.equal(parseScreenChoice("> what is the status?\n  Can you check it?", { requireConfirmation: true }), null);
+
   // An earlier Antigravity user turn ("> ..." plus a wrapped line) is not a menu.
   const oldTurn = [
     "> what is the status?",
