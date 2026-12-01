@@ -33,7 +33,7 @@ export function clip(text) {
  * @returns {string}
  */
 function basename(path) {
-  return typeof path === "string" ? path.split("/").pop() : "";
+  return typeof path === "string" ? path.split(/[\\/]/).pop() : "";
 }
 
 /** Tool names categorized as read operations. */
@@ -59,7 +59,7 @@ const CODE_SEARCH_NAMES = new Set([
 
 /** Tool names categorized as web search or fetching operations. */
 const SEARCH_NAMES = new Set([
-  "webfetch", "websearch", "search_web", "fetch"
+  "webfetch", "websearch", "search_web", "web_search", "fetch"
 ]);
 
 /**

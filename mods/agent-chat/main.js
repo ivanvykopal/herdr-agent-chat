@@ -79,6 +79,7 @@ import { resolveOpenCodeModel } from "./opencode-data.js";
 import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
+import { OmpTranscript, ompModelLabel } from "./omp-transcript.js";
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
@@ -918,6 +919,7 @@ export default class AgentChat extends View {
       codex: CodexTranscript,
       antigravity: AntigravityTranscript,
       agy: AntigravityTranscript,
+      omp: OmpTranscript,
     }[agentApp(live)];
     if (!Reader) return false;
     if (!(this.transcript instanceof Reader) || this.transcript.terminal !== this.terminal) {
@@ -3868,6 +3870,12 @@ export default class AgentChat extends View {
       const model = known?.name || tr?.modelLabel || seen?.model || null;
       if (!model) return { model: null, effort: null };
       return { model, effort: effortLabel(tr?.effort || seen?.effort) };
+    }
+    if (app === "omp") {
+      const tr = this.transcript instanceof OmpTranscript && this.transcript.terminal === this.terminal
+        ? this.transcript
+        : null;
+      return { model: ompModelLabel(tr?.model), effort: effortLabel(tr?.effort) };
     }
     const seen = parseScreenModel(this.rawText, app || "");
     return { model: seen?.model || null, effort: effortLabel(seen?.effort) };
