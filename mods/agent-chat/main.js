@@ -74,6 +74,7 @@ import { OpenCodeTranscript } from "./opencode-transcript.js";
 import { CodexTranscript } from "./codex-transcript.js";
 import { applyCodexModel, codexAppServerVersion, codexModelEffort, codexScreenModel, codexSupportsInlineModel } from "./codex-model-picker.js";
 import { resolveOpenCodeModel } from "./opencode-data.js";
+import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 
 /** Width of the reading column, in px. */
@@ -401,19 +402,6 @@ function cloneBlocks(blocks) {
 }
 
 /**
- * Key names that type `text` into a TUI search field with `hc keys`: lowercase
- * letters, digits, `.` `-` `/` and `space`. Other characters are dropped; the
- * OpenCode pickers match fuzzily and ignore case.
- * @param {string} text
- * @returns {string[]}
- */
-function pickerKeys(text) {
-  return [...String(text).toLowerCase()]
-    .map((ch) => (ch === " " ? "space" : /[a-z0-9.\-/]/.test(ch) ? ch : null))
-    .filter(Boolean);
-}
-
-/**
  * Runs an hc command and throws if it exits non-zero.
  * @param {string[]} args
  * @returns {Promise<any>}
@@ -491,6 +479,8 @@ export default class AgentChat extends View {
     this.agyPendingModel = null;
     this.modelsTerminal = null;
     this.modelsAt = 0;
+    // Terminals whose OpenCode is reopening: chat text must not reach their shell.
+    this.openCodeAttaching = new Set();
     this.modelsLoading = false;
     this._cliLines = 0;
     this._cliFetching = false;
@@ -1605,6 +1595,7 @@ export default class AgentChat extends View {
    * when remote so `hc` does not wrap the message in `<hc from="…/ppid:…">`.
    */
   async sendTextToTerminal(text, { force = false, terminal = this.terminal } = {}) {
+    if (this.openCodeAttaching.has(terminal)) throw new Error("OpenCode is switching model, try again in a moment");
     const machine = terminalMachine(terminal);
     const localAddr = terminalLocalAddress(terminal);
     const args = ["send", ...(force ? ["--force"] : []), "--", localAddr, text];
@@ -1747,7 +1738,7 @@ export default class AgentChat extends View {
 
   /** Dispatches the next queued message once the agent is ready for another turn. */
   drainQueue(cx) {
-    if (this._drainingQueue || this.demo || !this.terminal) return;
+    if (this._drainingQueue || this.demo || !this.terminal || this.openCodeAttaching.has(this.terminal)) return;
     if (this.screenChoice()) return;
     if (this.status === "working" || this.status === "blocked" || this.status === "error") return;
     const terminal = this.terminal;
@@ -1799,6 +1790,7 @@ export default class AgentChat extends View {
       try {
         if (!val) {
           // Only images attached: submit what the agent already holds.
+          if (this.openCodeAttaching.has(terminal)) throw new Error("OpenCode is switching model, try again in a moment");
           await hcOrThrow(["keys", terminal, "enter"]);
         } else {
           await this.sendTextToTerminal(val, { terminal, force: this.status === "blocked" });
@@ -1822,7 +1814,7 @@ export default class AgentChat extends View {
 
   /** Sends a single key to the agent terminal. */
   sendKey(key, cx) {
-    if (!this.terminal) return;
+    if (!this.terminal || this.openCodeAttaching.has(this.terminal)) return;
     cx.spawn(async (cx) => {
       try {
         await hcOrThrow(["keys", this.terminal, key]);
@@ -1836,7 +1828,7 @@ export default class AgentChat extends View {
 
   /** Sends a sequence of keys to the agent terminal. */
   sendKeys(keys, cx) {
-    if (!this.terminal) return;
+    if (!this.terminal || this.openCodeAttaching.has(this.terminal)) return;
     cx.spawn(async (cx) => {
       try {
         await hcOrThrow(["keys", this.terminal, ...keys]);
@@ -3906,15 +3898,13 @@ export default class AgentChat extends View {
         ? this.transcript.sessionId
         : null;
     if (!session) {
-      this.switchOpenCodeModelInPicker(model, variant, cx);
+      this.switchFreshOpenCodeModel(model, variant, cx);
       return;
     }
-    const on = spaces().find((s) => s.active)?.machine ?? null;
+    const on = terminalMachine(this.terminal);
     cx.spawn(async (cx) => {
       try {
-        const ref = { id: model.modelID, providerID: model.providerID };
-        if (variant) ref.variant = variant;
-        const body = JSON.stringify({ model: ref });
+        const body = JSON.stringify({ model: openCodeModelRef(model, variant) });
         const r = await exec("opencode", ["api", "--data", body, "POST", `/api/session/${session}/model`], { on });
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `exit ${r.code}`);
         const name = model.name || model.modelID;
@@ -3941,120 +3931,51 @@ export default class AgentChat extends View {
   }
 
   /**
-   * Switches a fresh OpenCode TUI (no session row yet, so no API session to
-   * address) by driving its native pickers:
-   * - another model: `/models` opens "Select model"; typing "<name> <provider>"
-   *   filters it and Enter picks the first match. A model with variants then
-   *   opens "Select variant", answered the same way.
-   * - same model (effort only), or a model pick that skipped "Select variant"
-   *   (OpenCode remembers each model's last variant): `ctrl+t` ("Variant
-   *   cycle") steps through the variants until the footer shows the target.
-   * Text is only typed once the expected picker is on screen, so nothing lands
-   * in the prompt as a message. The footer is read back to confirm the result.
+   * Switches a fresh OpenCode TUI, which has no session for the API to address:
+   * creates one with the model set and reopens the TUI on it.
    * @param {any} model catalogue entry
    * @param {string|null} variant effort, or null for the model default
    * @param {any} cx
    */
-  switchOpenCodeModelInPicker(model, variant, cx) {
+  switchFreshOpenCodeModel(model, variant, cx) {
     if (!this.beginModelSelection(cx)) return;
     const terminal = this.terminal;
-    const current = this.currentOpenCodeModel();
-    const sameModel = current?.modelID === model.modelID && current?.providerID === model.providerID;
-    const hasVariants = Array.isArray(model.variants) && model.variants.length > 0;
-    // An effort the model does not offer would match nothing in its picker.
+    if (this.openCodeAttaching.has(terminal)) return;
+    const on = terminalMachine(terminal);
     if (variant && !(model.variants || []).some((v) => v.id === variant)) variant = null;
-    const screen = async () => {
-      const res = await hc(["read", terminal, "--lines", "0", "--json"]);
-      return res.code === 0 && res.stdout ? JSON.parse(res.stdout)?.text || "" : "";
+    this.openCodeAttaching.add(terminal);
+    this.notice = "Switching model…";
+    cx.notify();
+    // `kill` and `hc send` run beside the terminal; `exec` with no machine is local.
+    const must = async (command, args) => {
+      const r = await exec(command, args, { on });
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `${command} exited ${r.code}`);
+      return r.stdout.trim();
     };
-    // Polls the screen until `test` holds, for up to ~2.4 s. Timers go
-    // through the spawned task's own `cx`; the caller's is gone by then.
-    const until = async (cx, test, tries = 24) => {
-      for (let i = 0; i < tries; i++) {
-        await new Promise((resolve) => cx.timer.after(100, resolve));
-        const text = await screen();
-        if (test(text)) return text;
-      }
-      return null;
-    };
-    const footerOf = (text) => parseScreenModel(text, "opencode");
-    // The footer already shows the wanted model and effort (OpenCode keeps a
-    // model's last variant and then skips "Select variant").
-    const done = (text) => {
-      if (/Select (?:model|variant)|Commands/.test(text)) return false;
-      const seen = footerOf(text);
-      const picked = seen?.model ? resolveOpenCodeModel(this.models, this.providers, seen.model) : null;
-      return picked?.modelID === model.modelID && (seen.effort || null) === (hasVariants ? variant || null : seen.effort || null);
-    };
-    // Typed as key presses, not `hc send`: a send waits ~5 s to see whether
-    // the text started a turn, which a picker search never does.
-    const type = (text) => hcOrThrow(["keys", terminal, ...pickerKeys(text), "enter"]);
     cx.spawn(async (cx) => {
       try {
-        let variantOpen = false;
-        if (!sameModel) {
-          // ctrl+x m is OpenCode's "Switch model"; unlike typing `/models` it
-          // leaves a half-written prompt alone.
-          await hcOrThrow(["keys", terminal, "ctrl+x", "m"]);
-          if (!(await until(cx, (text) => /Select model/.test(text)))) throw new Error("OpenCode model picker did not open");
-          // Each key costs ~45 ms: name the provider only when another one
-          // offers a model of the same name.
-          const name = model.name || model.modelID;
-          const shared = this.models.filter((m) => (m.name || m.modelID) === name).length > 1;
-          const provider = shared ? this.providers?.[model.providerID] || model.providerID || "" : "";
-          await type(`${name} ${provider}`.trim());
-          if (hasVariants) {
-            // "Select variant" opens a moment after the model picker closes,
-            // so a bare footer in between is not an answer yet.
-            const text = await until(cx, (text) => /Select variant/.test(text) || done(text), 4);
-            variantOpen = Boolean(text && /Select variant/.test(text));
-          }
-        }
-        if (hasVariants && !variantOpen && !done(await screen())) {
-          // ctrl+t is OpenCode's "Variant cycle" (default → each variant →
-          // default). One key per step and nothing typed into the TUI, so it
-          // beats the command palette; stop once the footer shows the target.
-          const want = variant || null;
-          let reached = false;
-          for (let step = 0; step <= model.variants.length && !reached; step++) {
-            const before = footerOf(await screen())?.effort || null;
-            if (before === want) {
-              reached = true;
-              break;
-            }
-            await hcOrThrow(["keys", terminal, "ctrl+t"]);
-            await until(cx, (text) => (footerOf(text)?.effort || null) !== before, 6);
-          }
-          if (!reached && (footerOf(await screen())?.effort || null) !== want) {
-            throw new Error(`OpenCode effort ${effortLabel(want) || "Default"} not reached`);
-          }
-        }
-        if (variantOpen) await type(variant || "Default");
-        const footer = await until(
-          cx,
-          // Closed and redrawn: a frame mid-redraw has no footer yet.
-          (text) => !/Select (?:model|variant)/.test(text) && Boolean(footerOf(text)?.model)
-        );
-        if (!footer) {
-          await hc(["keys", terminal, "esc"]);
-          throw new Error("OpenCode picker did not close");
-        }
-        this.rawText = footer;
-        const seen = footerOf(footer);
-        const picked = resolveOpenCodeModel(this.models, this.providers, seen?.model);
-        if (picked && picked.modelID !== model.modelID) throw new Error(`OpenCode picked ${picked.name || picked.modelID}`);
-        const name = model.name || model.modelID;
-        this.notice = variant ? `${name} · ${effortLabel(variant)} selected` : `${name} selected`;
-        cx.timer.after(2500, (cx) => {
-          this.notice = null;
-          cx.notify();
+        await attachOpenCodeSession({
+          model,
+          variant,
+          wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+          get: async () => JSON.parse((await hcOrThrow(["get", terminal, "--json"])).stdout),
+          read: async () => (await this.readLiveScreen(terminal)) || "",
+          api: async (method, path, body) => {
+            const out = await must("opencode", ["api", ...(body ? ["--data", JSON.stringify(body)] : []), method, path]);
+            return out ? JSON.parse(out) : null;
+          },
+          stop: (pid) => must("kill", ["-TERM", String(pid)]),
+          run: (line) =>
+            on ? must("hc", ["send", "--", terminalLocalAddress(terminal), line]) : hcOrThrow(["send", "--", terminal, line]),
         });
-        cx.notify();
-        // The badge reads the footer just stored; the full refresh (transcript,
-        // switch notice) takes seconds and runs on its own.
+        const name = model.name || model.modelID;
+        this.flashNotice(variant ? `${name} · ${effortLabel(variant)} selected` : `${name} selected`, cx);
         cx.spawn(async (cx) => this.update(cx));
       } catch (err) {
-        this.flashNotice(`Could not switch model: ${err instanceof Error ? err.message : String(err)}`, cx);
+        // Stays up: it may name the command that reopens the session.
+        this.notice = `Could not switch model: ${err instanceof Error ? err.message : String(err)}`;
+      } finally {
+        this.openCodeAttaching.delete(terminal);
       }
       cx.notify();
     });
