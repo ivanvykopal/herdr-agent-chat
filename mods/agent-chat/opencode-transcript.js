@@ -100,10 +100,11 @@ export class OpenCodeTranscript {
     }
     await fs.mkdir(this.scratch, { recursive: true });
     const safeTerm = String(this.terminal || "").replace(/[^A-Za-z0-9_-]/g, "_");
-    // One directory per query: two chat panes on the same terminal can poll
-    // concurrently without reading each other's half-written output.
-    const dir = await fs.mkdtemp(`${this.scratch}/opencode-${safeTerm}-`);
-    const out = `${dir}/rows.json`;
+    // One file per query: two chat panes on the same terminal can poll
+    // concurrently without reading each other's half-written output. Herdr's
+    // `fs/promises` has no `mkdtemp` or `rm`, so the name itself is unique.
+    const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    const out = `${this.scratch}/opencode-${safeTerm}-${unique}.json`;
     try {
       const res = await exec("sqlite3", ["-readonly", "-json", this.db, `.output ${out}`, query]);
       if (res.code !== 0) return null;
@@ -111,7 +112,10 @@ export class OpenCodeTranscript {
       return text.trim() ? JSON.parse(text) : [];
     } finally {
       // Query output can contain full conversations; do not retain it.
-      await fs.rm(dir, { recursive: true, force: true });
+      // The file may not exist when sqlite3 failed before opening it.
+      try {
+        await fs.unlink(out);
+      } catch (_e) {}
     }
   }
 
