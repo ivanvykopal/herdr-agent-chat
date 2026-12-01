@@ -41,6 +41,14 @@ export async function runSh(script, args, machine = null) {
 }
 
 /**
+ * Everything from 1-based line `fromLine` to the end of a file.
+ * @returns {Promise<{code: number, stdout: string, stderr: string}|null>} null when this computer has no `sh`
+ */
+export function tailFrom(path, fromLine, machine = null) {
+  return runSh('tail -n "+$1" "$2"', [String(fromLine), path], machine);
+}
+
+/**
  * Reads the total line count and last `tailLines` complete lines of a JSONL file
  * in a single process, both locally and over SSH.
  */

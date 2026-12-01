@@ -13,6 +13,7 @@ import {
   EARLIER_BATCH_LINES,
   readJsonlTail,
   readJsonlRange,
+  tailFrom,
 } from "./jsonl-tail.js";
 import {
   textOf,
@@ -80,6 +81,7 @@ export class ClaudeTranscript {
     this.queuedPrompts = new Set();
     this.miss = null;
     this.pid = null;
+    this.cwd = null;
     this.pidAt = 0;
     this.size = 0;
     this.startLine = 1;
@@ -101,6 +103,31 @@ export class ClaudeTranscript {
   }
 
   /**
+   * The newest interactive Claude session whose folder is this terminal's.
+   * @param {string} h home folder
+   * @returns {Promise<{sessionId: string, cwd: string}|null>}
+   */
+  async sessionByCwd(h) {
+    if (!this.cwd) return null;
+    const same = (a, b) => String(a || "").replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase() === String(b || "").replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
+    let best = null;
+    try {
+      for (const name of await fs.readdir(`${h}/.claude/sessions`)) {
+        if (!name.endsWith(".json")) continue;
+        try {
+          const session = JSON.parse(await fs.readFile(`${h}/.claude/sessions/${name}`, "utf8"));
+          if (!session?.sessionId || (session.kind && session.kind !== "interactive") || !same(session.cwd, this.cwd)) continue;
+          const at = session.updatedAt || session.startedAt || 0;
+          if (!best || at > best.at) best = { at, session };
+        } catch (_e) {}
+      }
+    } catch (_e) {
+      return null;
+    }
+    return best?.session ?? null;
+  }
+
+  /**
    * Finds this terminal's transcript; null when it is not a Claude Code session.
    * Remembers scan misses for 10 s to avoid repeating filesystem scans every second.
    * @returns {Promise<string|null>}
@@ -112,7 +139,9 @@ export class ClaudeTranscript {
     if (!this.pid || now - this.pidAt > 3000) {
       const res = await hc(["get", this.terminal, "--json"]);
       if (res.code !== 0) return null;
-      this.pid = JSON.parse(res.stdout)?.foreground?.pid || null;
+      const info = JSON.parse(res.stdout);
+      this.pid = info?.foreground?.pid || null;
+      this.cwd = info?.foreground?.cwd || info?.cwd || null;
       this.pidAt = now;
     }
     const pid = this.pid;
@@ -128,7 +157,11 @@ export class ClaudeTranscript {
     } catch (_e) {
       // The pid may have been replaced since the last `hc get`: retry it next poll.
       this.pidAt = 0;
-      return null;
+      // On Windows the terminal's foreground process is the shell that started
+      // Claude, not Claude, so no file carries its pid: use the session
+      // started in the terminal's folder instead.
+      session = this.machine ? null : await this.sessionByCwd(h);
+      if (!session) return null;
     }
     if (!session?.sessionId) return null;
 
@@ -233,8 +266,8 @@ export class ClaudeTranscript {
       // Nothing was appended; skip the `tail` process entirely.
       lines = [];
     } else {
-      const res = await exec("tail", ["-n", `+${this.lines + 1}`, path], this.machine ? { on: this.machine } : undefined);
-      if (res.code !== 0) return null;
+      const res = await tailFrom(path, this.lines + 1, this.machine);
+      if (!res || res.code !== 0) return null;
       const end = res.stdout.lastIndexOf("\n");
       const complete = end >= 0 ? res.stdout.slice(0, end) : "";
       lines = complete ? complete.split("\n") : [];

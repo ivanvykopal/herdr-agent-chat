@@ -21,6 +21,7 @@ import {
   readJsonlTail,
   readJsonlRange,
   runSh,
+  tailFrom,
 } from "./jsonl-tail.js";
 import {
   textOf,
@@ -260,7 +261,7 @@ export class OmpTranscript {
       this.hasEarlier = tail.hasEarlier;
       lines = tail.lines;
     } else {
-      const res = await runSh('tail -n "+$1" "$2"', [String(this.lines + 1), path]);
+      const res = await tailFrom(path, this.lines + 1);
       if (!res || res.code !== 0) return null;
       const end = res.stdout.lastIndexOf("\n");
       const complete = end >= 0 ? res.stdout.slice(0, end) : "";

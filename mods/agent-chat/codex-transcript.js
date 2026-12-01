@@ -15,6 +15,7 @@ import {
   EARLIER_BATCH_LINES,
   readJsonlTail,
   readJsonlRange,
+  tailFrom,
 } from "./jsonl-tail.js";
 
 const CODEX_HARNESS_BLOCK = /^\s*<(environment_context|permissions instructions|INSTRUCTIONS|app-context|user_instructions)\b/i;
@@ -426,8 +427,8 @@ export class CodexTranscript {
     } else if (stat && stat.size === this.size) {
       lines = [];
     } else {
-      const res = await exec("tail", ["-n", `+${this.lines + 1}`, path], this.machine ? { on: this.machine } : undefined);
-      if (res.code !== 0) return null;
+      const res = await tailFrom(path, this.lines + 1, this.machine);
+      if (!res || res.code !== 0) return null;
       const end = res.stdout.lastIndexOf("\n");
       const complete = end >= 0 ? res.stdout.slice(0, end) : "";
       lines = complete ? complete.split("\n") : [];
