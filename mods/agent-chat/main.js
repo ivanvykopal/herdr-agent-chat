@@ -70,6 +70,7 @@ import { resolvePaneVisibility } from "./pane-visibility.js";
 import { demoBlocks } from "./demo-blocks.js";
 import { pickBodyFont } from "./body-font.js";
 import { promoteQueuedMessage } from "./steer.js";
+import { CLIPBOARD_SCRIPT, deliverMessage, imageMarker, imagesIn, nextImageNumber, removeImageMarker } from "./composer-images.js";
 import { ClaudeTranscript } from "./claude-transcript.js";
 import { OpenCodeTranscript } from "./opencode-transcript.js";
 import { CodexTranscript } from "./codex-transcript.js";
@@ -459,7 +460,8 @@ export default class AgentChat extends View {
     this._composerHeight = -1;
     this._drawnStatus = "";
     this._blockKeys = "";
-    this.attached = 0;
+    // Staged images by number; `[Image #N]` in a message refers to one.
+    this.images = new Map();
     this.rawText = "";
     this.historyCache = new Map();
     this.rawHistoryCache = new Map();
@@ -497,6 +499,9 @@ export default class AgentChat extends View {
     this.messageQueues = new Map();
     this.pendingSteers = new Map();
     this._drainingQueue = false;
+    /** Image messages being typed into a terminal right now. */
+    this._sendingTexts = new Set();
+    this._sendingImages = false;
 
     ensureAgentChatKeyBindings(cx);
     this.handle = cx.focus_handle();
@@ -513,7 +518,7 @@ export default class AgentChat extends View {
       }
       this.send(cx);
     });
-    // An image paste has no text for the input; the agent reads the clipboard itself.
+    // An image paste has no text for the input; it is kept here until sent.
     this.input.on("paste_other", (_e, cx) => this.pasteImage(cx));
     this.input.on("focus", (_e, cx) => {
       this.inputFocused = true;
@@ -1582,34 +1587,101 @@ export default class AgentChat extends View {
     });
   }
 
-  /** Forwards a non-text paste (an image) to the agent as Ctrl+V and marks its position in the input. */
+  /** Numbers of the images the composer's text mentions. */
+  composerImages() {
+    return imagesIn(this.input.value(), this.images);
+  }
+
+  /** Forgets images no draft, queued or in-flight message mentions any more. */
+  pruneImages() {
+    const texts = [this.input.value() || "", ...this._sendingTexts, ...[...this.messageQueues.values()].flat()];
+    for (const n of [...this.images.keys()]) {
+      if (!texts.some((text) => text.includes(imageMarker(n)))) this.images.delete(n);
+    }
+  }
+
+  /** Keeps the clipboard's image with the draft and marks its position in the input. */
   pasteImage(cx) {
     if (!this.terminal || this.screenChoice()) return;
+    this.pruneImages();
+    const n = nextImageNumber(this.images);
+    // The marker goes in now, where the cursor is; sending waits for the file.
+    const path = this.saveClipboardImage();
+    const entry = { path };
+    this.images.set(n, entry);
+    this.input.replace_with_token({ id: `image-${n}-${Date.now()}`, text: imageMarker(n), label: `🖼 Image #${n}` });
+    cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await hcOrThrow(["keys", this.terminal, "ctrl+v"]);
-        const n = (this.attached || 0) + 1;
-        this.attached = n;
-        const token = { id: `image-${n}`, text: `[Image #${n}]`, label: `🖼 Image #${n}` };
-        if (typeof this.input.replace_with_token === "function") {
-          this.input.replace_with_token(token);
-        } else {
-          this.input.replace(token.text);
-        }
+        await path;
       } catch (err) {
+        if (this.images.get(n) === entry) this.removeImage(n, cx);
         this.flashNotice(err, cx);
+        cx.notify();
       }
-      cx.notify();
     });
+  }
+
+  /** Writes the clipboard's image to a file of its own, and returns the path. */
+  async saveClipboardImage() {
+    const dir = (await exec("mktemp", ["-d", "/tmp/agent-chat-image.XXXXXX"])).stdout.trim();
+    const res = await exec("osascript", ["-e", CLIPBOARD_SCRIPT, `${dir}/image.png`]);
+    if (res.code !== 0) throw new Error("The clipboard holds no image");
+    return res.stdout.trim();
+  }
+
+  /** Takes an image out of the draft. */
+  removeImage(n, cx) {
+    this.input.set_value(removeImageMarker(this.input.value(), n));
+    this.pruneImages();
+    cx.notify();
+  }
+
+  /** Delivers a message holding images: each is pasted as a file the agent attaches. */
+  async sendImagesToTerminal(text, terminal, cx) {
+    if (this.status === "blocked" && terminal === this.terminal) throw new Error("Answer the agent's prompt before sending images");
+    this._sendingTexts.add(text);
+    try {
+      await deliverMessage({
+        text,
+        images: this.images,
+        put: async (n) => {
+          const file = await this.images.get(n).path;
+          return JSON.parse((await hcOrThrow(["put", terminal, file, "--json"])).stdout).path;
+        },
+        paste: async (chunk) => {
+          const { rows, cols } = JSON.parse((await hcOrThrow(["get", terminal, "--json"])).stdout);
+          const res = await exec("expect", [`${appHome()}/mods/agent-chat/paste.exp`, terminal, String(rows), String(cols), chunk]);
+          if (res.code !== 0) throw new Error("Could not paste into the agent's terminal");
+        },
+        read: () => this.readLiveScreen(terminal),
+        keys: (keys) => hcOrThrow(["keys", terminal, ...keys]),
+        wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+        idle: () => ["idle", "done"].includes(findAgent(terminal)?.status),
+      });
+    } finally {
+      this._sendingTexts.delete(text);
+    }
   }
 
   /**
    * Sends text to the given terminal, running `hc send` on the target machine
    * when remote so `hc` does not wrap the message in `<hc from="…/ppid:…">`.
    */
-  async sendTextToTerminal(text, { force = false, terminal = this.terminal } = {}) {
+  async sendTextToTerminal(text, { force = false, terminal = this.terminal, cx = null } = {}) {
     if (this.openCodeAttaching.has(terminal)) throw new Error("OpenCode is switching model, try again in a moment");
     if (this.sessionSwitching.has(terminal)) throw new Error("Finish the session change in the terminal first");
+    // A plain message must not land inside one still being typed.
+    if (this._sendingImages) throw new Error("Still attaching images, try again in a moment");
+    if (cx && imagesIn(text, this.images).length) {
+      this._sendingImages = true;
+      try {
+        await this.sendImagesToTerminal(text, terminal, cx);
+      } finally {
+        this._sendingImages = false;
+      }
+      return;
+    }
     const machine = terminalMachine(terminal);
     const localAddr = terminalLocalAddress(terminal);
     const args = ["send", ...(force ? ["--force"] : []), "--", localAddr, text];
@@ -1734,7 +1806,7 @@ export default class AgentChat extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await this.sendTextToTerminal(text, { terminal, force: this.status === "blocked" });
+        await this.sendTextToTerminal(text, { terminal, cx, force: this.status === "blocked" });
         if (steerEntry) await this.steerSent(terminal, text, cx);
         this.returnToLive(cx);
         await this.update(cx);
@@ -1753,7 +1825,7 @@ export default class AgentChat extends View {
 
   /** Dispatches the next queued message once the agent is ready for another turn. */
   drainQueue(cx) {
-    if (this._drainingQueue || this.demo || !this.terminal || this.openCodeAttaching.has(this.terminal)) return;
+    if (this._drainingQueue || this._sendingImages || this.demo || !this.terminal || this.openCodeAttaching.has(this.terminal)) return;
     if (this.screenChoice()) return;
     if (this.status === "working" || this.status === "blocked" || this.status === "error") return;
     const terminal = this.terminal;
@@ -1764,11 +1836,17 @@ export default class AgentChat extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await this.sendTextToTerminal(next, { terminal });
+        await this.sendTextToTerminal(next, { terminal, cx });
         this.returnToLive(cx);
         await this.update(cx);
       } catch (err) {
-        queue.unshift(next);
+        if (imagesIn(next, this.images).length) {
+          // Back to the draft: the queue would type it again on every poll.
+          const draft = (this.input.value() || "").trim();
+          this.input.set_value(draft ? `${next}\n${draft}` : next);
+        } else {
+          queue.unshift(next);
+        }
         this.flashNotice(err, cx);
       } finally {
         this._drainingQueue = false;
@@ -1777,11 +1855,11 @@ export default class AgentChat extends View {
     });
   }
 
-  /** Sends the composer input or attached images to the agent terminal, or queues while working. */
+  /** Sends the composer input, images included, to the agent terminal, or queues while working. */
   send(cx) {
     const val = (this.input.value() || "").trim();
-    if (this.demo || !this.terminal || this.screenChoice() || (!val && !this.attached)) return;
-    if (this.status === "working" && this.sendMode === "queue" && val && !this.attached) {
+    if (this.demo || !this.terminal || this.screenChoice() || !val) return;
+    if (this.status === "working" && this.sendMode === "queue") {
       let queue = this.messageQueues.get(this.terminal);
       if (!queue) {
         queue = [];
@@ -1794,7 +1872,7 @@ export default class AgentChat extends View {
     }
     const terminal = this.terminal;
     const steerEntry =
-      this.status === "working" && this.sendMode === "steer" && val && !this.attached
+      this.status === "working" && this.sendMode === "steer" && !imagesIn(val, this.images).length
         ? this.addPendingSteer(terminal, val)
         : null;
     if (steerEntry) {
@@ -1803,16 +1881,11 @@ export default class AgentChat extends View {
     }
     cx.spawn(async (cx) => {
       try {
-        if (!val) {
-          // Only images attached: submit what the agent already holds.
-          if (this.openCodeAttaching.has(terminal)) throw new Error("OpenCode is switching model, try again in a moment");
-          await hcOrThrow(["keys", terminal, "enter"]);
-        } else {
-          await this.sendTextToTerminal(val, { terminal, force: this.status === "blocked" });
-          if (steerEntry) await this.steerSent(terminal, val, cx);
-        }
-        if (!steerEntry) this.input.set_value("");
-        this.attached = 0;
+        await this.sendTextToTerminal(val, { terminal, cx, force: this.status === "blocked" });
+        if (steerEntry) await this.steerSent(terminal, val, cx);
+        // Attaching takes seconds: keep anything typed meanwhile.
+        else if ((this.input.value() || "").trim() === val) this.input.set_value("");
+        this.pruneImages();
         this.returnToLive(cx);
         await this.update(cx);
       } catch (err) {
@@ -1857,7 +1930,7 @@ export default class AgentChat extends View {
 
   /** Sends a single key to the agent terminal. */
   sendKey(key, cx) {
-    if (!this.terminal || this.openCodeAttaching.has(this.terminal)) return;
+    if (!this.terminal || this._sendingImages || this.openCodeAttaching.has(this.terminal)) return;
     cx.spawn(async (cx) => {
       try {
         await hcOrThrow(["keys", this.terminal, key]);
@@ -1871,7 +1944,7 @@ export default class AgentChat extends View {
 
   /** Sends a sequence of keys to the agent terminal. */
   sendKeys(keys, cx) {
-    if (!this.terminal || this.openCodeAttaching.has(this.terminal)) return;
+    if (!this.terminal || this._sendingImages || this.openCodeAttaching.has(this.terminal)) return;
     cx.spawn(async (cx) => {
       try {
         await hcOrThrow(["keys", this.terminal, ...keys]);
@@ -1885,11 +1958,11 @@ export default class AgentChat extends View {
 
   /** Why /new and /resume cannot run now, or null. */
   sessionCommandBlocker() {
+    if (this._sendingImages) return "Still attaching images, try again in a moment.";
     if (this.sessionSwitching.has(this.terminal)) return "Finish the session change in the terminal first.";
     if (this.openCodeAttaching?.has(this.terminal) || this.codexSwitching) return "The agent is switching model, try again in a moment.";
     if (this.status === "working") return "Stop the agent before changing sessions.";
     if (this.status === "blocked" || this.screenChoice()) return "Answer the agent's prompt before changing sessions.";
-    if (this.attached > 0) return "Send or clear the attached image before changing sessions.";
     if (this.currentQueue().length > 0) return "Send or remove the queued messages before changing sessions.";
     return null;
   }
@@ -3837,18 +3910,14 @@ export default class AgentChat extends View {
     this.chooseModel(`/model ${targetId}`, cx);
   }
 
-  /** Closes the picker and prevents its terminal command from consuming an attached image. */
+  /** Closes the picker and refuses while an image message is being typed. */
   beginModelSelection(cx) {
     this.closeModelMenu();
     cx.notify();
     if (!this.terminal || this.codexSwitching) return false;
-    if (this.attached > 0) {
-      this.notice = "Send or clear the attached image before switching models.";
-      cx.notify();
-      cx.timer.after(4000, (cx) => {
-        this.notice = null;
-        cx.notify();
-      });
+    // Its command would land in the message being typed.
+    if (this._sendingImages) {
+      this.flashNotice("Still attaching images, try again in a moment", cx);
       return false;
     }
     return true;
@@ -4599,7 +4668,7 @@ export default class AgentChat extends View {
    */
   renderComposer(t, cx) {
     const rawVal = this.input.value() || "";
-    const hasText = !this.screenChoice() && (Boolean(rawVal.trim()) || this.attached > 0);
+    const hasText = !this.screenChoice() && Boolean(rawVal.trim());
     const working = this.status === "working";
 
     const approvalCard = this.renderPendingApprovalActions(t, cx);
@@ -4777,35 +4846,34 @@ export default class AgentChat extends View {
               : t.border
           )
           // Top attachment strip
-          .when(this.attached > 0, (el) =>
+          .when(this.composerImages().length > 0, (el) =>
             el.child(
               h_flex()
-                .items_center()
+                .flex_wrap()
                 .gap(6)
-                .px(8)
-                .py(4)
-                .rounded(6)
-                .bg(t.background)
-                .border_1()
-                .border_color(t.border)
-                .child(
-                  div()
-                    .text_size(12)
-                    .text_color(t.foreground)
-                    .child(this.attached === 1 ? "🖼 Image attached" : `🖼 ${this.attached} images attached`)
-                )
-                .child(
-                  div()
-                    .id("clear-attachment")
-                    .cursor_pointer()
-                    .text_size(14)
-                    .text_color(t.dim)
-                    .hover((s) => s.text_color(t.ansi1 || "#ef4444"))
-                    .on_click((_e, cx) => {
-                      this.attached = 0;
-                      cx.notify();
-                    })
-                    .child("×")
+                .children(
+                  this.composerImages().map((n) =>
+                    h_flex()
+                      .items_center()
+                      .gap(6)
+                      .px(8)
+                      .py(4)
+                      .rounded(6)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .child(div().text_size(12).text_color(t.foreground).child(`🖼 Image #${n}`))
+                      .child(
+                        div()
+                          .id(`remove-image-${n}`)
+                          .cursor_pointer()
+                          .text_size(14)
+                          .text_color(t.dim)
+                          .hover((s) => s.text_color(t.ansi1 || "#ef4444"))
+                          .on_click((_e, cx) => this.removeImage(n, cx))
+                          .child("×")
+                      )
+                  )
                 )
             )
           )

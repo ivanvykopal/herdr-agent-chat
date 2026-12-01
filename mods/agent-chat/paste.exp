@@ -1,0 +1,20 @@
+# Bracketed paste into a terminal without Enter: <terminal> <rows> <cols> <text>.
+# `hc send` always submits and `hc keys` cannot paste. Attaching at the
+# terminal's own size leaves its layout alone.
+set timeout 8
+log_user 0
+lassign $argv t rows cols text
+set stty_init "rows $rows cols $cols raw -echo"
+spawn -noecho hc attach $t
+expect {
+  -re .+ {}
+  timeout { exit 1 }
+  eof { exit 1 }
+}
+after 300
+send -- "\033\[200~$text\033\[201~"
+after 400
+# Ctrl+\ detaches.
+send -- "\034"
+expect eof
+exit 0
