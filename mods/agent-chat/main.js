@@ -1024,7 +1024,9 @@ export default class AgentChat extends View {
     }
     this.status = nextStatus;
     let blocks = result.blocks;
-    if (this._screenSwitch?.terminal === this.terminal && this._screenSwitch.notices.length) {
+    // An OpenCode session logs its own switches; a notice from before it is stale.
+    const screenNotices = isAntigravity || isCodex || isFreshOpenCode;
+    if (screenNotices && this._screenSwitch?.terminal === this.terminal && this._screenSwitch.notices.length) {
       // Skip a live notice once the transcript shows the same switch itself.
       const lastUser = blocks.findLastIndex((block) => block.type === "user");
       const logged = new Set(
