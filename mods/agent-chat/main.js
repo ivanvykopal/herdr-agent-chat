@@ -1287,6 +1287,13 @@ export default class AgentChat extends View {
    */
   fetchEarlierFromCli(cx) {
     if (this._cliFetching || this._cliExhausted || this.demo || !this.terminal) return;
+    // OpenCode is full screen: it has no scrollback, and paging keys would act
+    // on whatever it shows (a picker moves its selection).
+    if (agentApp(findAgent(this.terminal)) === "opencode") {
+      this._cliExhausted = true;
+      cx.notify();
+      return;
+    }
     const terminal = this.terminal;
     const switchGen = this._switchGen;
     this._cliFetching = true;
