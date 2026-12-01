@@ -300,6 +300,26 @@ export class OpenCodeItemCache {
   }
 }
 
+/** Tells whether this store keeps message content in its own table (2.4+). */
+export const OPENCODE_PARTS_QUERY = "select 1 as ok from sqlite_master where type = 'table' and name = 'session_part'";
+
+/**
+ * Columns of one `session_message` row `x`. OpenCode 2.4 leaves `content`
+ * empty there and keeps each part in `session_part`; messages written before
+ * the upgrade still carry theirs inline. A part changes without its message
+ * row, so the row's time is the newest of both.
+ * @param {boolean} parts whether the store has `session_part`
+ */
+function messageColumns(parts) {
+  if (!parts) return "x.seq, x.type, x.time_updated, x.data";
+  const own = "from session_part where session_id = x.session_id and message_id = x.id";
+  return (
+    `x.seq, x.type, max(x.time_updated, coalesce((select max(time_updated) ${own}), 0)) as time_updated, ` +
+    `case when exists (select 1 ${own}) then json_set(x.data, '$.content', ` +
+    `json((select json_group_array(json(p.data)) from (select data ${own} order by ordinal) p))) else x.data end as data`
+  );
+}
+
 /**
  * One SQLite statement that resolves the session and returns its changed
  * messages in the same invocation. `kind` separates the session row from
@@ -316,6 +336,7 @@ export function buildOpenCodePollQuery({
   knownSessionId = null,
   minCreatedMs = 0,
   limit = 0,
+  parts = false,
 } = {}) {
   const minCreated = Number.isFinite(Number(minCreatedMs)) ? Math.max(0, Math.floor(Number(minCreatedMs))) : 0;
   const maxRows = Number.isFinite(Number(limit)) ? Math.max(0, Math.floor(Number(limit))) : 0;
@@ -335,14 +356,17 @@ export function buildOpenCodePollQuery({
       ? `(directory = ${q(cwd)}) desc, time_updated desc`
       : "time_updated desc";
   const sinceMs = Number.isFinite(Number(since)) ? Math.max(0, Math.floor(Number(since))) : 0;
+  const changed = parts
+    ? `(time_updated >= ${sinceMs} or id in (select message_id from session_part where session_id = (select id from s) and time_updated >= ${sinceMs}))`
+    : `time_updated >= ${sinceMs}`;
   const messagesWhere = knownSessionId
-    ? `session_id = (select id from s) and (time_updated >= ${sinceMs} or (select id from s) <> ${q(knownSessionId)})`
-    : `session_id = (select id from s) and time_updated >= ${sinceMs}`;
+    ? `session_id = (select id from s) and (${changed} or (select id from s) <> ${q(knownSessionId)})`
+    : `session_id = (select id from s) and ${changed}`;
   const messagesLimit = maxRows > 0 ? ` order by seq desc limit ${maxRows}` : "";
 
   return (
     `with s as (select id, model from session_v2 where ${where} order by ${orderBy} limit 1), ` +
-    `m as (select seq, type, time_updated, data from session_message where ${messagesWhere}${messagesLimit}) ` +
+    `m as (select ${messageColumns(parts)} from (select * from session_message where ${messagesWhere}${messagesLimit}) x) ` +
     `select 0 as ord, 'session' as kind, s.id as id, s.model as model, null as seq, null as type, null as time_updated, null as data from s ` +
     `union all ` +
     `select 1 as ord, 'message' as kind, null as id, null as model, m.seq as seq, m.type as type, m.time_updated as time_updated, m.data as data from m ` +
@@ -350,11 +374,11 @@ export function buildOpenCodePollQuery({
   );
 }
 
-export function buildOpenCodeEarlierQuery({ sessionId, beforeSeq, limit = 20 } = {}) {
+export function buildOpenCodeEarlierQuery({ sessionId, beforeSeq, limit = 20, parts = false } = {}) {
   const maxRows = Number.isFinite(Number(limit)) ? Math.max(1, Math.floor(Number(limit))) : 20;
   const seqCutoff = Number.isFinite(Number(beforeSeq)) ? Math.floor(Number(beforeSeq)) : 0;
   return (
-    `select seq, type, time_updated, data from session_message ` +
+    `select ${messageColumns(parts)} from session_message x ` +
     `where session_id = ${q(sessionId)} and seq < ${seqCutoff} ` +
     `order by seq desc limit ${maxRows}`
   );

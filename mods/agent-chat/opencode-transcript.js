@@ -17,6 +17,7 @@ import {
   buildOpenCodePollQuery,
   buildOpenCodeEarlierQuery,
   extractOpenCodeSessionId,
+  OPENCODE_PARTS_QUERY,
   OpenCodeItemCache,
 } from "./opencode-data.js";
 
@@ -62,6 +63,8 @@ export class OpenCodeTranscript {
     this._working = null;
     this.itemsCache = new OpenCodeItemCache();
     this.itemRebuilds = 0;
+    this.hasParts = false; // store keeps content in `session_part` (2.4+)
+    this.partsCheckedAt = 0;
   }
 
   async resolveHome() {
@@ -120,6 +123,21 @@ export class OpenCodeTranscript {
   }
 
   /**
+   * Whether the store has `session_part`. Once seen it stays; until then it is
+   * checked again now and then, since OpenCode can be upgraded while open.
+   */
+  async storeHasParts() {
+    if (!this.hasParts && Date.now() - this.partsCheckedAt > 15_000) {
+      const rows = await this.sql(OPENCODE_PARTS_QUERY);
+      if (rows) {
+        this.hasParts = rows.length > 0;
+        this.partsCheckedAt = Date.now();
+      }
+    }
+    return this.hasParts;
+  }
+
+  /**
    * Applies the model stored on the resolved `session_v2` row.
    * @param {any} row
    */
@@ -156,6 +174,7 @@ export class OpenCodeTranscript {
 
     // One sqlite3 process resolves the session and returns its changed rows.
     const initialLoad = this.messages.size === 0;
+    const parts = await this.storeHasParts();
     const rows = await this.sql(
       buildOpenCodePollQuery({
         sessionId,
@@ -165,6 +184,7 @@ export class OpenCodeTranscript {
         knownSessionId: before,
         minCreatedMs,
         limit: initialLoad ? 20 : 0,
+        parts,
       })
     );
     if (!rows) return null;
@@ -229,6 +249,7 @@ export class OpenCodeTranscript {
         sessionId: this.sessionId,
         beforeSeq: this.minSeq,
         limit,
+        parts: this.hasParts,
       })
     );
     if (!rows || rows.length === 0) {
