@@ -69,6 +69,7 @@ import {
 import { resolvePaneVisibility } from "./pane-visibility.js";
 import { demoBlocks } from "./demo-blocks.js";
 import { pickBodyFont } from "./body-font.js";
+import { promoteQueuedMessage } from "./steer.js";
 import { ClaudeTranscript } from "./claude-transcript.js";
 import { OpenCodeTranscript } from "./opencode-transcript.js";
 import { CodexTranscript } from "./codex-transcript.js";
@@ -1725,6 +1726,7 @@ export default class AgentChat extends View {
     cx.spawn(async (cx) => {
       try {
         await this.sendTextToTerminal(text, { terminal, force: this.status === "blocked" });
+        if (steerEntry) await this.steerSent(terminal, text, cx);
         this.returnToLive(cx);
         await this.update(cx);
       } catch (err) {
@@ -1798,6 +1800,7 @@ export default class AgentChat extends View {
           await hcOrThrow(["keys", terminal, "enter"]);
         } else {
           await this.sendTextToTerminal(val, { terminal, force: this.status === "blocked" });
+          if (steerEntry) await this.steerSent(terminal, val, cx);
         }
         if (!steerEntry) this.input.set_value("");
         this.attached = 0;
@@ -1814,6 +1817,33 @@ export default class AgentChat extends View {
       }
       cx.notify();
     });
+  }
+
+  /**
+   * Makes a message just sent to a working agent join its current turn when
+   * the harness queued it instead. The text is already delivered, so a failure
+   * is only reported: throwing would put it back in the composer to send twice.
+   */
+  async steerSent(terminal, text, cx) {
+    const tr = this.transcript;
+    const on = terminalMachine(terminal);
+    try {
+      await promoteQueuedMessage({
+        app: agentApp(findAgent(terminal)),
+        text,
+        session: tr instanceof OpenCodeTranscript && tr.terminal === terminal ? tr.sessionId : null,
+        read: () => this.readLiveScreen(terminal),
+        press: (key) => hcOrThrow(["keys", terminal, key]),
+        api: async (args) => {
+          const res = await exec("opencode", ["api", ...args], { on });
+          if (res.code !== 0) throw new Error((res.stderr || res.stdout || "").trim() || `exit ${res.code}`);
+          return res.stdout;
+        },
+        wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+      });
+    } catch (err) {
+      this.flashNotice(new Error(`Sent, but could not steer: ${err instanceof Error ? err.message : err}`), cx);
+    }
   }
 
   /** Sends a single key to the agent terminal. */
