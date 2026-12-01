@@ -224,6 +224,33 @@ const PY_LOCATE_AGY = [
   "    except Exception: pass",
 ].join("\n");
 
+/** Log of the conversation with this title that the process has open. */
+const PY_NAMED_AGY = [
+  "import os, re, sqlite3, subprocess, sys",
+  "name, pid = sys.argv[1], sys.argv[2]",
+  "base = os.path.expanduser('~/.gemini/antigravity-cli')",
+  "fd = f'/proc/{pid}/fd'",
+  "if os.path.isdir(fd):",
+  "    names = []",
+  "    for e in os.listdir(fd):",
+  "        try: names.append(os.readlink(os.path.join(fd, e)))",
+  "        except OSError: pass",
+  "else:",
+  "    names = subprocess.run(['lsof', '-a', '-p', pid, '-Fn'], capture_output=True, text=True).stdout.splitlines()",
+  "opened = {m.group(1) for m in (re.search(r'conversations/([0-9a-f-]+)\\.db', n) for n in names) if m}",
+  "cut = name.endswith('…') or name.endswith('...')",
+  "head = name.rstrip('….') if cut else name",
+  "con = sqlite3.connect(f'file:{base}/conversation_summaries.db?mode=ro', uri=True)",
+  "for cid, title in con.execute('SELECT conversation_id, title FROM conversation_summaries ORDER BY last_modified_time DESC'):",
+  "    title = re.split(r'\\s{2,}', title.strip())[0]",
+  "    if cid not in opened or not (title.startswith(head) if cut else title == name): continue",
+  "    for f in ('transcript_full.jsonl', 'transcript.jsonl'):",
+  "        p = os.path.join(base, 'brain', cid, '.system_generated', 'logs', f)",
+  "        if os.path.isfile(p): print(p); sys.exit(0)",
+].join("\n");
+
+const conversationOf = (path) => /\/brain\/([^/]+)\//.exec(path || "")?.[1] || null;
+
 export class AntigravityTranscript {
   constructor(terminal) {
     this.terminal = terminal;
@@ -244,6 +271,26 @@ export class AntigravityTranscript {
     this.rawLines = [];
     this._blocks = null;
     this._working = null;
+  }
+
+  /**
+   * Follows a `/new` or `/resume`: drops the old conversation and looks for
+   * the resumed one by title, or for a transcript created after `since`.
+   * @param {{kind: string, name: string|null, since: number, cwds: string[], pid: number|null}} change
+   */
+  async switchSession({ kind, name, since, cwds, pid }) {
+    const oldId = conversationOf(this.path);
+    let path = null;
+    if (kind === "resume") {
+      const on = this.machine ? { on: this.machine } : undefined;
+      const res = name ? await exec("python3", ["-c", PY_NAMED_AGY, name, String(pid || "")], on) : null;
+      path = res?.code === 0 ? res.stdout.trim() : "";
+      if (!path) return;
+    }
+    this.reset();
+    this.miss = 0;
+    this.path = path;
+    this.switched = kind === "new" ? { oldId, since, cwds } : null;
   }
 
   reset() {
@@ -287,12 +334,18 @@ export class AntigravityTranscript {
       } catch (_e) {}
     }
 
-    const res = await exec(
-      "python3",
-      ["-c", PY_LOCATE_AGY, hint, String(this.pid || ""), cwd, String(createdMs || 0)],
-      this.machine ? { on: this.machine } : undefined
-    );
-    const found = res.code === 0 ? res.stdout.trim() : "";
+    // After `/new` the process keeps the old conversation open: only a newer transcript counts.
+    const sw = this.switched;
+    let found = "";
+    for (const dir of sw ? sw.cwds : [cwd]) {
+      const args = sw
+        ? [hint === sw.oldId ? "" : hint, "", dir, String(sw.since)]
+        : [hint, String(this.pid || ""), dir, String(createdMs || 0)];
+      const res = await exec("python3", ["-c", PY_LOCATE_AGY, ...args], this.machine ? { on: this.machine } : undefined);
+      found = res.code === 0 ? res.stdout.trim() : "";
+      if (sw?.oldId && conversationOf(found) === sw.oldId) found = "";
+      if (found) break;
+    }
     if (found) {
       this.miss = 0;
       this.path = found;

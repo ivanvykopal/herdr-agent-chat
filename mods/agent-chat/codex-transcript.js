@@ -283,6 +283,20 @@ const PY_LOCATE_CODEX = [
   "    except Exception: pass",
 ].join("\n");
 
+/** Rollout of the named thread; a terminal title may cut the name with an ellipsis. */
+const PY_NAMED_CODEX = [
+  "import os, sqlite3, sys",
+  "name = sys.argv[1]; cwds = sys.argv[2:]",
+  "db = os.path.join(os.path.expanduser('~/.codex'), 'state_5.sqlite')",
+  "con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)",
+  "cut = name.endswith('…') or name.endswith('...')",
+  "base = name.rstrip('….') if cut else name",
+  "for path, title, label, cwd in con.execute('SELECT rollout_path, title, name, cwd FROM threads WHERE attached_thread_parent_id IS NULL ORDER BY updated_at DESC'):",
+  "    if cwd not in cwds: continue",
+  "    if any(t and (t.startswith(base) if cut else t == name) for t in (title, label)) and os.path.isfile(path):",
+  "        print(path); break",
+].join("\n");
+
 export class CodexTranscript {
   constructor(terminal) {
     this.terminal = terminal;
@@ -303,6 +317,27 @@ export class CodexTranscript {
     this.rawLines = [];
     this._blocks = null;
     this._working = null;
+  }
+
+  /**
+   * Follows a `/new` or `/resume`: drops the old session and looks for the
+   * resumed one by name, or for a rollout created after `since`.
+   * @param {{kind: string, name: string|null, since: number, cwds: string[]}} change
+   */
+  async switchSession({ kind, name, since, cwds }) {
+    const oldPath = this.path;
+    let path = null;
+    if (kind === "resume") {
+      const on = this.machine ? { on: this.machine } : undefined;
+      const res = name ? await exec("python3", ["-c", PY_NAMED_CODEX, name, ...cwds], on) : null;
+      path = res?.code === 0 ? res.stdout.trim() : "";
+      if (!path) return;
+    }
+    this.reset();
+    this.sessionId = null;
+    this.miss = 0;
+    this.path = path;
+    this.switched = kind === "new" ? { oldPath, since, cwds } : null;
   }
 
   reset() {
@@ -330,7 +365,7 @@ export class CodexTranscript {
     const createdMs = term?.created_ms || 0;
     const recPath = (Array.isArray(term?.records) ? term.records : [])
       .find((r) => typeof r === "string" && /rollout-.*\.jsonl$/.test(r));
-    if (recPath) {
+    if (recPath && recPath !== this.switched?.oldPath) {
       this.path = recPath;
       return this.path;
     }
@@ -345,12 +380,19 @@ export class CodexTranscript {
       } catch (_e) {}
     }
 
-    const res = await exec(
-      "python3",
-      ["-c", PY_LOCATE_CODEX, cwd, String(this.pid || ""), String(createdMs || 0)],
-      this.machine ? { on: this.machine } : undefined
-    );
-    const found = res.code === 0 ? res.stdout.trim() : "";
+    // After `/new` the process still points at the old session: only a newer rollout counts.
+    const sw = this.switched;
+    let found = "";
+    for (const dir of sw ? sw.cwds : [cwd]) {
+      const res = await exec(
+        "python3",
+        ["-c", PY_LOCATE_CODEX, dir, sw ? "" : String(this.pid || ""), String(sw?.since || createdMs || 0)],
+        this.machine ? { on: this.machine } : undefined
+      );
+      found = res.code === 0 ? res.stdout.trim() : "";
+      if (found === sw?.oldPath) found = "";
+      if (found) break;
+    }
     if (found) {
       this.miss = 0;
       this.path = found;

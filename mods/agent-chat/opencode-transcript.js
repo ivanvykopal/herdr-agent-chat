@@ -20,6 +20,7 @@ import {
   OPENCODE_PARTS_QUERY,
   OpenCodeItemCache,
 } from "./opencode-data.js";
+import { openCodeArgvSession } from "./opencode-attach.js";
 
 export { textOf, clip, toolTitle, classifyTool, itemsToBlocks } from "./transcript-blocks.js";
 
@@ -159,17 +160,47 @@ export class OpenCodeTranscript {
     return prettyModel(this.model);
   }
 
+  /**
+   * Follows a `/new` or `/resume`. Herdr's record and the TUI's argv keep
+   * naming the old session until the next turn, so that id is ignored.
+   * @param {{kind: string, since: number}} change
+   */
+  async switchSession({ kind, since }) {
+    this.switched = { ignore: new Set([this.sessionId, ...this.namedIds()].filter(Boolean)), since: kind === "new" ? since : 0 };
+    this.clearSession();
+  }
+
+  /** Session ids that Herdr's record and the TUI's argv name, best first. */
+  namedIds() {
+    const term = terminals().find((t) => t.address === this.terminal);
+    return [extractOpenCodeSessionId(term?.records), openCodeArgvSession(term?.foreground?.argv)].filter(Boolean);
+  }
+
+  clearSession() {
+    this.sessionId = null;
+    this.sessionModel = false;
+    this.messages = new Map();
+    this.since = 0;
+    this.minSeq = null;
+    this.hasEarlier = false;
+    this._blocks = null;
+    this.itemsCache.clear();
+  }
+
   async refresh(agentWorking) {
     const before = this.sessionId;
     const agent = agents().find((a) => a.address === this.terminal);
     const term = terminals().find((t) => t.address === this.terminal);
-    const title = (agent?.title || "").replace(/^OC\s*\|\s*/, "").trim();
+    const rawTitle = (agent?.title || "").replace(/^OC\s*\|\s*/, "").trim();
+    // A fresh conversation's title is just the program name.
+    const title = this.switched && rawTitle === "OpenCode" ? "" : rawTitle;
     const cwd = term?.foreground?.cwd || term?.cwd || null;
-    const minCreatedMs =
-      !this.sessionId && !title && Number(term?.created_ms) > 0
+    const minCreatedMs = this.switched && !title
+      ? this.switched.since
+      : !this.sessionId && !title && Number(term?.created_ms) > 0
         ? Math.max(0, Number(term.created_ms) - 5000)
         : 0;
-    const sessionId = extractOpenCodeSessionId(term?.records);
+    const sessionId = this.namedIds().find((id) => !this.switched?.ignore.has(id)) || null;
     this.itemsCache.rebuilds = 0;
 
     // One sqlite3 process resolves the session and returns its changed rows.

@@ -75,6 +75,7 @@ import { CodexTranscript } from "./codex-transcript.js";
 import { applyCodexModel, codexAppServerVersion, codexModelEffort, codexScreenModel, codexSupportsInlineModel } from "./codex-model-picker.js";
 import { resolveOpenCodeModel } from "./opencode-data.js";
 import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
+import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 
 /** Width of the reading column, in px. */
@@ -481,6 +482,8 @@ export default class AgentChat extends View {
     this.modelsAt = 0;
     // Terminals whose OpenCode is reopening: chat text must not reach their shell.
     this.openCodeAttaching = new Set();
+    // Terminals running /new or /resume: chat text must not reach their picker.
+    this.sessionSwitching = new Set();
     this.modelsLoading = false;
     this._cliLines = 0;
     this._cliFetching = false;
@@ -1596,6 +1599,7 @@ export default class AgentChat extends View {
    */
   async sendTextToTerminal(text, { force = false, terminal = this.terminal } = {}) {
     if (this.openCodeAttaching.has(terminal)) throw new Error("OpenCode is switching model, try again in a moment");
+    if (this.sessionSwitching.has(terminal)) throw new Error("Finish the session change in the terminal first");
     const machine = terminalMachine(terminal);
     const localAddr = terminalLocalAddress(terminal);
     const args = ["send", ...(force ? ["--force"] : []), "--", localAddr, text];
@@ -1838,6 +1842,126 @@ export default class AgentChat extends View {
       }
       cx.notify();
     });
+  }
+
+  /** Why /new and /resume cannot run now, or null. */
+  sessionCommandBlocker() {
+    if (this.sessionSwitching.has(this.terminal)) return "Finish the session change in the terminal first.";
+    if (this.openCodeAttaching?.has(this.terminal) || this.codexSwitching) return "The agent is switching model, try again in a moment.";
+    if (this.status === "working") return "Stop the agent before changing sessions.";
+    if (this.status === "blocked" || this.screenChoice()) return "Answer the agent's prompt before changing sessions.";
+    if (this.attached > 0) return "Send or clear the attached image before changing sessions.";
+    if (this.currentQueue().length > 0) return "Send or remove the queued messages before changing sessions.";
+    return null;
+  }
+
+  /**
+   * Runs the harness's own /new or /resume. Resume opens the native picker in
+   * a peek over the chat; the feed follows whichever session was chosen.
+   * @param {"new"|"resume"} kind
+   * @param {any} cx
+   */
+  runSession(kind, cx) {
+    const terminal = this.terminal;
+    const app = agentApp(findAgent(terminal));
+    if (this.demo || !terminal || !sessionCommands(app)) return;
+    const blocker = this.sessionCommandBlocker();
+    if (blocker) {
+      this.flashNotice(blocker, cx);
+      cx.notify();
+      return;
+    }
+    const reader = this.transcript?.terminal === terminal ? this.transcript : null;
+    const since = Date.now();
+    this.sessionSwitching.add(terminal);
+    this.closeModelMenu();
+    this.pickerOpen = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const info = async () => JSON.parse((await hcOrThrow(["get", terminal, "--json"])).stdout);
+      try {
+        const { switched, name } = await runSessionCommand({
+          app,
+          kind,
+          read: async () => (await this.readLiveScreen(terminal)) || "",
+          title: async () => (await info()).title || "",
+          keys: (keys) => hcOrThrow(["keys", terminal, ...keys]),
+          wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+          onPicker: () => run("terminal.peek", { terminal }),
+        });
+        if (switched) {
+          const now = await info();
+          const cwds = [...new Set([now.foreground?.cwd, now.cwd].filter(Boolean))];
+          await reader?.switchSession?.({ kind, name, since, cwds, pid: now.foreground?.pid || null });
+          this.forgetConversation(terminal, cx);
+        }
+      } catch (err) {
+        if (this.terminal === terminal) this.flashNotice(err, cx);
+      } finally {
+        this.sessionSwitching.delete(terminal);
+        if (this.terminal === terminal) await this.update(cx);
+      }
+      cx.notify();
+    });
+  }
+
+  /** Drops what the chat cached of the terminal's previous conversation. */
+  forgetConversation(terminal, cx) {
+    this.historyCache.delete(terminal);
+    this.rawHistoryCache.delete(terminal);
+    this.pendingSteers.delete(terminal);
+    if (this.terminal !== terminal) return;
+    // A poll still reading the old conversation must drop its result.
+    this._generation++;
+    this._updating = false;
+    this._signature = "";
+    this._blockKeys = "";
+    this._lastText = undefined;
+    this._liveScreen = null;
+    this._screenAt = 0;
+    this._screenSwitch = null;
+    this._feedSource = null;
+    this._readFor = null;
+    this.claudePending = null;
+    this.agyPendingModel = null;
+    this._cliLines = 0;
+    this._cliExhausted = false;
+    this._cliPageUps = 0;
+    this.expanded.clear();
+    this.setBlocks([]);
+    this.returnToLive(cx);
+  }
+
+  /** Top bar with the harness's own New and Resume commands. */
+  renderSessionBar(t) {
+    const commands = sessionCommands(agentApp(findAgent(this.terminal)));
+    const enabled = !this.sessionCommandBlocker();
+    const button = (kind, label, icon) =>
+      h_flex()
+        .id(`session-${kind}`)
+        .items_center()
+        .gap(6)
+        .px(8)
+        .h(26)
+        .rounded(6)
+        .opacity(enabled ? 1 : 0.5)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(`${label} session (${commands[kind]})`)
+        .on_click((_e, cx) => this.runSession(kind, cx))
+        .child(svg(`mods/agent-chat/icons/${icon}.svg`).size(13).text_color(t.dim))
+        .child(div().text_size(12).text_color(t.foreground).child(label));
+    return h_flex()
+      .id("chat-session-bar")
+      .w_full()
+      .flex_none()
+      .h(34)
+      .px(12)
+      .gap(4)
+      .items_center()
+      .justify_end()
+      .child(button("new", "New", "plus"))
+      .child(button("resume", "Resume", "history"));
   }
 
   /** Stops / interrupts the running agent. */
@@ -5079,6 +5203,7 @@ export default class AgentChat extends View {
       .relative()
       .size_full()
       .bg(t.background)
+      .when(Boolean(sessionCommands(agentApp(findAgent(this.terminal)))), (el) => el.child(this.renderSessionBar(t)))
       .child(this.renderFeed(t, monoFont, cx))
       .child(this.renderComposer(t, cx))
       // Floating, in the root so it covers the feed instead of shrinking it.
