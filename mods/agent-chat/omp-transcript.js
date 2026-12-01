@@ -13,7 +13,7 @@
 // `thinking_level_change`, `title` / `title_change`, and a few `custom_message`
 // rows. Branches (`parentId`) are read in file order; omp appends, so the file
 // order is the conversation the person saw.
-import { hc, home, agents, terminals } from "herdr";
+import { hc, home, exec, agents, terminals } from "herdr";
 import * as fs from "fs/promises";
 import {
   INITIAL_TAIL_LINES,
@@ -146,6 +146,7 @@ export class OmpTranscript {
     this.terminal = terminal;
     this.machine = terminalMachine(terminal);
     this.localTerminal = terminalLocalAddress(terminal);
+    this.remoteHome = null;
     this.path = null;
     this.titleSeen = null;
     this.locatedAt = 0;
@@ -185,6 +186,29 @@ export class OmpTranscript {
     this.turnStart = 0;
   }
 
+  /** The home folder of the machine the terminal runs on. */
+  async resolveHome() {
+    if (!this.machine) return home().replace(/\\/g, "/");
+    if (!this.remoteHome) {
+      const res = await exec("sh", ["-lc", 'printf "%s" "$HOME"'], { on: this.machine });
+      if (res.code === 0 && res.stdout.trim()) this.remoteHome = res.stdout.trim();
+    }
+    return this.remoteHome ?? null;
+  }
+
+  /** File names in a folder here or on the terminal's machine; empty when it is missing. */
+  async listDir(dir) {
+    if (!this.machine) {
+      try {
+        return await fs.readdir(dir);
+      } catch (_e) {
+        return [];
+      }
+    }
+    const res = await runSh('ls -1 "$1" 2>/dev/null', [dir], this.machine);
+    return res?.code === 0 ? res.stdout.split("\n").filter(Boolean) : [];
+  }
+
   /**
    * Finds this terminal's session file; null when none is found (not an omp
    * terminal on this machine, or no session written yet).
@@ -192,7 +216,6 @@ export class OmpTranscript {
    * @returns {Promise<string|null>}
    */
   async locate(terminalTitle) {
-    if (this.machine) return null;
     const now = Date.now();
     if (this.path && terminalTitle === this.titleSeen && now - this.locatedAt < RELOCATE_MS) {
       return this.path;
@@ -208,18 +231,14 @@ export class OmpTranscript {
     } catch (_e) {
       return this.path;
     }
-    const h = home().replace(/\\/g, "/");
+    const h = await this.resolveHome();
+    if (!h) return this.path;
     const root = `${h}/.omp/agent/sessions`;
     // The foreground process knows where the agent runs; the terminal's own cwd can be stale.
     const dirs = [...new Set([info?.foreground?.cwd, info?.cwd].map((c) => ompSessionDirName(c, h)).filter(Boolean))];
     const paths = [];
     for (const dir of dirs) {
-      let names;
-      try {
-        names = await fs.readdir(`${root}/${dir}`);
-      } catch (_e) {
-        continue;
-      }
+      const names = await this.listDir(`${root}/${dir}`);
       // File names start with the start time, so the last ones are the newest sessions.
       for (const name of names.filter((n) => n.endsWith(".jsonl")).sort().slice(-CANDIDATES)) {
         paths.push(`${root}/${dir}/${name}`);
@@ -229,7 +248,7 @@ export class OmpTranscript {
 
     // The host's fs has no stat, so two `stat` / `head` calls over every file
     // read each one's age and first line, where omp keeps the session title.
-    const scan = await runSh('stat -c "%Y" "$@"; printf "\\n---\\n"; head -q -n 1 "$@"', paths);
+    const scan = await runSh('stat -c "%Y" "$@"; printf "\\n---\\n"; head -q -n 1 "$@"', paths, this.machine);
     if (!scan || scan.code !== 0) return this.path;
     const found = parseOmpCandidates(scan.stdout, paths);
     if (!found.length) return this.path;
@@ -254,14 +273,14 @@ export class OmpTranscript {
     if (!path) return null;
     let lines;
     if (this.lines === 0) {
-      const tail = await readJsonlTail(path, INITIAL_TAIL_LINES);
+      const tail = await readJsonlTail(path, INITIAL_TAIL_LINES, this.machine);
       if (!tail) return null;
       this.lines = tail.totalLines;
       this.startLine = tail.startLine;
       this.hasEarlier = tail.hasEarlier;
       lines = tail.lines;
     } else {
-      const res = await tailFrom(path, this.lines + 1);
+      const res = await tailFrom(path, this.lines + 1, this.machine);
       if (!res || res.code !== 0) return null;
       const end = res.stdout.lastIndexOf("\n");
       const complete = end >= 0 ? res.stdout.slice(0, end) : "";
@@ -283,7 +302,7 @@ export class OmpTranscript {
       return { blocks: this._blocks || [], changed: false, hasEarlier: false };
     }
     const from = Math.max(1, this.startLine - batchLines);
-    const older = await readJsonlRange(this.path, from, this.startLine - 1);
+    const older = await readJsonlRange(this.path, from, this.startLine - 1, this.machine);
     this.startLine = from;
     this.hasEarlier = from > 1;
     if (!older.length) {
