@@ -70,6 +70,7 @@ import {
 import { resolvePaneVisibility } from "./pane-visibility.js";
 import * as fsp from "fs/promises";
 import { demoBlocks } from "./demo-blocks.js";
+import { CHART_H, CHART_W, chartSvg, tableChart } from "./chart.js";
 import { pickBodyFont } from "./body-font.js";
 import { promoteQueuedMessage } from "./steer.js";
 import { CLIPBOARD_SCRIPT, deliverMessage, imageMarker, imagesIn, nextImageNumber, removeImageMarker } from "./composer-images.js";
@@ -3423,6 +3424,147 @@ export default class AgentChat extends View {
       }
       case "table": {
         const cols = Math.max(1, (block.header || []).length);
+        const lineChart = tableChart(block);
+        const cellText = (content, key, isHeader) =>
+          div()
+            .min_w(0)
+            .text_size(13)
+            .line_height("20px")
+            .text_color(t.foreground)
+            .when(isHeader, (el) => el.font_weight(600))
+            .child(
+              content.trim()
+                ? TextView.markdown(key, content)
+                    .selectable(true)
+                    .on_link_click((url, cx) => this.handleLinkClick(url, cx))
+                : ""
+            );
+        // Number columns (not the first) become bars scaled to the column maximum,
+        // with the value beside the bar. Tables that become a line chart keep the grid.
+        const numOf = (s) => {
+          const m = /^\s*[*_`]*\s*([+\-\u2212]?\d+(?:[.,]\d+)?)/.exec(s ?? "");
+          return m ? Number(m[1].replace("\u2212", "-").replace(",", ".")) : NaN;
+        };
+        const isBold = (s) => /^\s*(\*\*|__)/.test(s ?? "");
+        // Per column: spread of the numbers (0 = not a bar column) and their range.
+        const colMin = [];
+        const colMax = Array.from({ length: cols }, (_, c) => {
+          colMin[c] = 0;
+          if (c === 0 || lineChart) return 0;
+          const vals = (block.rows || []).map((r) => numOf(r[c]));
+          const nums = vals.filter((v) => Number.isFinite(v));
+          if (nums.length < 2 || nums.length < vals.length * 0.6) return 0;
+          const max = Math.max(...nums);
+          const min = Math.min(...nums);
+          if (min < 0) {
+            colMin[c] = min;
+            return max - min > 0 ? max : 0;
+          }
+          return max;
+        });
+        // Bar length as a fraction of the column: from zero, or from the minimum when
+        // the column has negatives (omp does the same for deltas).
+        const barFrac = (c, n) =>
+          colMin[c] < 0 ? (n - colMin[c]) / (colMax[c] - colMin[c]) : n / colMax[c];
+        // A column with bold numbers highlights those; one without highlights all.
+        const colHasBold = Array.from({ length: cols }, (_, c) =>
+          (block.rows || []).some((r) => Number.isFinite(numOf(r[c])) && isBold(r[c]))
+        );
+        const rowBoldCount = (block.rows || []).filter((r) => isBold(r[0])).length;
+        if (colMax.some((m) => m > 0)) {
+          // Same shape as omp: label columns sized to their text, bar columns with a
+          // bar of fixed maximum length and the value beside it; nothing wraps.
+          const BAR_MIN = 90; // narrowest a bar column gets before the table scrolls
+          const plain = (x) => String(x ?? "").replace(/[*_`]/g, "").trim();
+          const rows = block.rows || [];
+          const head = block.header || [];
+          const colW = Array.from({ length: cols }, (_, c) => {
+            const lens = [plain(head[c]).length, ...rows.map((r) => plain(r[c]).length)];
+            const longest = Math.max(...lens);
+            if (colMax[c] > 0) {
+              const labelLen = Math.max(...rows.map((r) => (numOf(r[c]) >= 0 ? plain(r[c]).length : 0)));
+              return Math.round(labelLen * 7) + 4;
+            }
+            return Math.min(280, Math.round(longest * (c === 0 ? 8.2 : 7.4)) + 4);
+          });
+          const minWidth = colW.reduce((sum, w, c) => sum + (colMax[c] > 0 ? BAR_MIN + 8 + w : w) + 20, 0);
+          const renderBarRow = (cells, rowIdx, isHeader) =>
+            h_flex()
+              .w_full()
+              .items_center()
+              .gap(20)
+              .h(isHeader ? 26 : 30)
+              .px(6)
+              .rounded(4)
+              .when(!isHeader && rowBoldCount > 0 && rowBoldCount < (block.rows || []).length && isBold(cells[0]), (el) =>
+                el.bg(withAlpha("#00b4ff", "1f"))
+              )
+              .children(
+                Array.from({ length: cols }, (_, c) => {
+                  const content = plain(cells[c]);
+                  const n = numOf(cells[c]);
+                  const isBar = colMax[c] > 0;
+                  const cell = isBar
+                    ? div().flex_1().min_w(BAR_MIN + 8 + colW[c]).overflow_hidden()
+                    : div().w(colW[c]).flex_none().overflow_hidden();
+                  if (!isHeader && isBar && Number.isFinite(n)) {
+                    const hot = !colHasBold[c] || isBold(cells[c]);
+                    return cell.child(
+                      h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(8)
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .child(
+                              div()
+                                .h(14)
+                                .w(`${Math.max(2, Math.round(barFrac(c, n) * 100))}%`)
+                                .rounded(3)
+                                .bg(hot ? "#00b4ff" : withAlpha(t.dim, "80"))
+                            )
+                        )
+                        .child(
+                          div()
+                            .w(colW[c])
+                            .flex_none()
+                            .text_size(12)
+                            .text_color(hot && colHasBold[c] ? t.foreground : t.dim)
+                            .when(hot && colHasBold[c], (el) => el.font_weight(700))
+                            .whitespace_nowrap()
+                            .child(content)
+                        )
+                    );
+                  }
+                  return cell.child(
+                    div()
+                      .text_size(13)
+                      .text_color(t.foreground)
+                      .whitespace_nowrap()
+                      .when(isHeader || (c === 0 && isBold(cells[c])), (el) => el.font_weight(700))
+                      .child(content)
+                  );
+                })
+              );
+          return v_flex()
+            .w_full()
+            .gap(6)
+            .child(div().text_size(11).text_color(t.dim).child("scaled per column"))
+            .child(
+              div()
+                .w_full()
+                .overflow_x_scroll()
+                .child(
+                  v_flex()
+                    .w_full()
+                    .min_w(minWidth)
+                    .child(renderBarRow(head, 0, true))
+                    .children(rows.map((cells, r) => renderBarRow(cells, r + 1, false)))
+                )
+            );
+        }
         const renderTableRow = (cells, rowIdx, isHeader) =>
           h_flex()
             .w_full()
@@ -3443,25 +3585,11 @@ export default class AgentChat extends View {
                       .w_full()
                       .when(align === "right", (el) => el.justify_end())
                       .when(align === "center", (el) => el.justify_center())
-                      .child(
-                        div()
-                          .min_w(0)
-                          .text_size(13)
-                          .line_height("20px")
-                          .text_color(t.foreground)
-                          .when(isHeader, (el) => el.font_weight(600))
-                          .child(
-                            content.trim()
-                              ? TextView.markdown(`${path}.r${rowIdx}.c${c}`, content)
-                                  .selectable(true)
-                                  .on_link_click((url, cx) => this.handleLinkClick(url, cx))
-                              : ""
-                          )
-                      )
+                      .child(cellText(content, `${path}.r${rowIdx}.c${c}`, isHeader))
                   );
               })
             );
-        return div()
+        const tableEl = div()
           .w_full()
           .overflow_x_scroll()
           .child(
@@ -3474,10 +3602,42 @@ export default class AgentChat extends View {
               .child(renderTableRow(block.header || [], 0, true))
               .children((block.rows || []).map((cells, r) => renderTableRow(cells, r + 1, false)))
           );
+        const chartEl = lineChart ? this.renderTableChart(block, t) : null;
+        return chartEl ? v_flex().w_full().gap(10).child(tableEl).child(chartEl) : tableEl;
       }
       default:
         return div();
     }
+  }
+
+  /**
+   * A line chart under a table of numbers (see `tableChart`). The host draws
+   * no shapes, so the chart is an SVG file in the data folder, written once per
+   * content and theme, then shown with `image`. Until it exists nothing shows.
+   * @param {{header?: string[], rows?: string[][]}} block
+   * @param {any} t theme
+   */
+  renderTableChart(block, t) {
+    const chart = tableChart(block);
+    if (!chart) return null;
+    const palette = ["#00b4ff", "#00e676", "#ff6b6b", "#ffb74d", "#b388ff", "#4dd0e1"];
+    const svgText = chartSvg(chart, { foreground: t.foreground, dim: t.dim, border: t.border, palette });
+    const name = `chart-${contentHash(svgText)}.svg`;
+    this._charts ??= new Set();
+    if (!this._charts.has(name)) {
+      const dir = `${home()}/.config/herdr-app/data/agent-chat`;
+      this._charts.add(name);
+      fsp.mkdir(dir, { recursive: true })
+        .then(() => fsp.writeFile(`${dir}/${name}`, svgText))
+        .then(() => {
+          this._chartsReady ??= new Set();
+          this._chartsReady.add(name);
+          this._cx?.notify();
+        })
+        .catch(() => this._charts.delete(name));
+    }
+    if (!this._chartsReady?.has(name)) return null;
+    return div().w_full().overflow_x_scroll().child(image(`data/agent-chat/${name}`).w(CHART_W).h(CHART_H).flex_none());
   }
 
   /**
@@ -5253,6 +5413,7 @@ export default class AgentChat extends View {
   }
 
   render(cx) {
+    this._cx = cx;
     const t = theme();
     const monoFont = settings().font_family ?? "JetBrains Mono";
 
