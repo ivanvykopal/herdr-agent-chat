@@ -22,6 +22,7 @@ import {
   settings,
   terminals,
   agents,
+  home,
   panes,
   focused,
   spaces,
@@ -67,6 +68,7 @@ import {
   needsInitialEarlierLoad,
 } from "./transcript-blocks.js";
 import { resolvePaneVisibility } from "./pane-visibility.js";
+import * as fsp from "fs/promises";
 import { demoBlocks } from "./demo-blocks.js";
 import { pickBodyFont } from "./body-font.js";
 import { promoteQueuedMessage } from "./steer.js";
