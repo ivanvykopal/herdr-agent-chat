@@ -40,6 +40,14 @@ A second paragraph straight after the first, to judge the space between paragrap
 | Lists | ok | nested three deep |
 | Code | \`ok\` | inline code in a cell |
 
+| Steps | Local γ=0 | Local γ=1 | URM γ=0 |
+|---|---|---|---|
+| 16 | 0.842 | 0.843 | 0.852 |
+| 32 | 0.917 | 0.922 | 0.909 |
+| 64 | 0.960 | 0.962 | 0.944 |
+| 128 | 0.978 | 0.981 | 0.963 |
+| 256 | 0.987 | 0.990 | 0.973 |
+
 > A blockquote with *emphasis* in it.
 >
 > > A quote nested inside it.
