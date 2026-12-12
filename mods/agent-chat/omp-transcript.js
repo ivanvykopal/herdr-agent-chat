@@ -32,6 +32,7 @@ import {
   terminalMachine,
   terminalLocalAddress,
 } from "./transcript-blocks.js";
+import { imageExtension } from "./image-files.js";
 
 /** Session files looked at when matching a title; omp names files by start time. */
 const CANDIDATES = 40;
@@ -119,7 +120,7 @@ export function parseOmpCandidates(stdout, paths) {
     try {
       const first = JSON.parse(firsts[i]);
       if (first?.type === "title" && typeof first.title === "string") title = first.title;
-    } catch (_e) {}
+    } catch {}
     return { path, mtime: Number(times[i]) || 0, title };
   });
 }
@@ -201,7 +202,7 @@ export class OmpTranscript {
     if (!this.machine) {
       try {
         return await fs.readdir(dir);
-      } catch (_e) {
+      } catch {
         return [];
       }
     }
@@ -228,7 +229,7 @@ export class OmpTranscript {
     let info;
     try {
       info = JSON.parse(res.stdout);
-    } catch (_e) {
+    } catch {
       return this.path;
     }
     const h = await this.resolveHome();
@@ -319,7 +320,7 @@ export class OmpTranscript {
     if (!line) return;
     try {
       this.ingest(JSON.parse(line));
-    } catch (_e) {
+    } catch {
       // A malformed line is skipped; the rest of the transcript still reads.
     }
   }
@@ -330,6 +331,23 @@ export class OmpTranscript {
     item.turn = this.turn;
     if (Number.isFinite(at) && this.turnStart) item.workedMs = Math.max(0, at - this.turnStart);
     return item;
+  }
+
+  /**
+   * Pictures a tool returned become feed items. omp stores the bytes in its blob
+   * folder and the row holds `blob:sha256:<hex>`; `machine` says where that
+   * folder is, so the feed can fetch it from there.
+   */
+  addPictures(content, entry) {
+    if (!Array.isArray(content)) return;
+    for (const part of content) {
+      if (part?.type !== "image" || typeof part.data !== "string") continue;
+      const hash = /^blob:sha256:([0-9a-f]{64})$/.exec(part.data)?.[1];
+      const ext = imageExtension(part.mimeType);
+      if (!hash || !ext) continue;
+      const picture = { type: "picture", text: `omp-${hash}.${ext}`, path: `~/.omp/agent/blobs/${hash}`, machine: this.machine || undefined };
+      this.items.push(this.stamp(picture, entry));
+    }
   }
 
   ingest(entry) {
@@ -407,6 +425,7 @@ export class OmpTranscript {
       tool.status = message.isError ? "error" : "done";
       tool.hasFailure = Boolean(message.isError);
       this.stamp(tool, entry);
+      this.addPictures(content, entry);
       return;
     }
 

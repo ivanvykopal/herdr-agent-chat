@@ -168,3 +168,38 @@ test("a malformed line is skipped and the rest still reads", () => {
   transcript.ingestLine(JSON.stringify(user("still here", 1)));
   assert.equal(transcript.blocks(false)[0].text, "still here");
 });
+
+test("an image a tool returned becomes a picture row after the worked section", () => {
+  const hash = "a".repeat(64);
+  const shot = entry(
+    "message",
+    {
+      message: {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "eval",
+        content: [
+          { type: "text", text: "plotted" },
+          { type: "image", data: `blob:sha256:${hash}`, mimeType: "image/png" },
+          { type: "image", data: "blob:sha256:short", mimeType: "image/png" },
+          { type: "image", data: `blob:sha256:${hash}`, mimeType: "image/bmp" },
+        ],
+      },
+    },
+    3
+  );
+  const { blocks } = read([user("plot it", 1), assistant([call("c1", "eval", { code: "plot()" })], 2), shot, assistant([{ type: "text", text: "Done" }], 4)]);
+  assert.deepEqual(blocks.map((b) => b.type), ["user", "tool_group", "picture", "assistant"]);
+  assert.equal(blocks[2].text, `omp-${hash}.png`);
+  assert.equal(blocks[2].path, `~/.omp/agent/blobs/${hash}`);
+});
+
+test("pictures of a terminal on another machine carry its name so they can be fetched", () => {
+  const transcript = new OmpTranscript("rpi5/t1");
+  const hash = "b".repeat(64);
+  for (const e of [user("x", 1), assistant([call("c1", "eval", {})], 2)]) transcript.ingestLine(JSON.stringify(e));
+  transcript.ingestLine(JSON.stringify(entry("message", { message: { role: "toolResult", toolCallId: "c1", content: [{ type: "image", data: `blob:sha256:${hash}`, mimeType: "image/png" }] } }, 3)));
+  const pic = transcript.blocks(false).find((b) => b.type === "picture");
+  assert.equal(pic.text, `omp-${hash}.png`);
+  assert.equal(pic.machine, "rpi5");
+});

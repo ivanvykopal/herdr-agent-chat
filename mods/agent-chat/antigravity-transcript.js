@@ -16,6 +16,9 @@ import {
   readJsonlRange,
   tailFrom,
 } from "./jsonl-tail.js";
+import { fileUriPath, imageExtension } from "./image-files.js";
+
+const conversationOf = (path) => /\/brain\/([^/]+)\//.exec(path || "")?.[1] || null;
 
 /**
  * Strips the leading `Created At:` / `Completed At:` timestamps Antigravity prepends to GENERIC tool outputs.
@@ -56,6 +59,25 @@ function splitSelection(value) {
   const eff = val.match(/\s*\((minimal|low|medium|high|xhigh|max|ultra)\)\s*$/i);
   if (!eff) return { model: val, effort: null };
   return { model: val.slice(0, -eff[0].length).trim(), effort: eff[1].toLowerCase() };
+}
+
+/**
+ * Images a tool returned become feed items. Antigravity saves them under the
+ * conversation's `logs/media` folder and the GENERIC row lists them as
+ * `media: [{mime_type, uri: "file:///…"}]`; `state.machine` says where that is.
+ * @param {{ items: Array<object>, machine?: string|null }} state
+ * @param {unknown} media
+ */
+function addPictures(state, media) {
+  if (!Array.isArray(media)) return;
+  for (const m of media) {
+    const path = fileUriPath(m?.uri);
+    const ext = imageExtension(m?.mime_type);
+    if (!path || !ext) continue;
+    const name = path.split("/").pop().replace(/\.[^.]*$/, "");
+    const key = `${conversationOf(path) || ""}-${name}`.replace(/[^A-Za-z0-9_-]/g, "_");
+    state.items.push({ type: "picture", text: `agy-${key}.${ext}`, path, machine: state.machine || undefined });
+  }
 }
 
 /**
@@ -149,6 +171,7 @@ export function ingestAntigravityEntry(state, entry) {
       tool.status = entry.is_error ? "error" : "done";
       tool.hasFailure = Boolean(entry.is_error);
     }
+    addPictures(state, entry.media);
     return;
   }
 
@@ -249,8 +272,6 @@ const PY_NAMED_AGY = [
   "        p = os.path.join(base, 'brain', cid, '.system_generated', 'logs', f)",
   "        if os.path.isfile(p): print(p); sys.exit(0)",
 ].join("\n");
-
-const conversationOf = (path) => /\/brain\/([^/]+)\//.exec(path || "")?.[1] || null;
 
 export class AntigravityTranscript {
   constructor(terminal) {

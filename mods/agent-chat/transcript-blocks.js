@@ -755,7 +755,7 @@ function itemsToBlocksByTurn(items, agentWorking) {
     }
     // Errors, interruptions and model switches stay in their turn, after the
     // worked section, instead of splitting it in two.
-    if (it.type === "notice") {
+    if (it.type === "notice" || it.type === "picture") {
       texts.push(it);
       continue;
     }
@@ -838,6 +838,8 @@ export function itemsToBlocks(items, agentWorking) {
   // A run of consecutive thoughts and tool calls: one section, so the feed
   // does not alternate "Thought", "Read", "Thought", "Bash"... line by line.
   let run = [];
+  // Pictures the run's tools returned: shown after the section, not splitting it.
+  let pictures = [];
   let lastChangedFiles = [];
 
   const flush = () => {
@@ -864,12 +866,16 @@ export function itemsToBlocks(items, agentWorking) {
       out.push(group);
     }
     run = [];
+    out.push(...pictures);
+    pictures = [];
   };
 
   for (const item of items) {
     const it = item.type === "tool" && item.status === "running" && !agentWorking ? { ...item, status: "done" } : item;
     if (it.type === "tool" || it.type === "thought") {
       run.push(it);
+    } else if (it.type === "picture" && run.length) {
+      pictures.push({ ...it });
     } else {
       flush();
       const block = { ...it };

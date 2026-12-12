@@ -83,6 +83,23 @@ import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 import { OmpTranscript, ompModelLabel } from "./omp-transcript.js";
+import { decodeBase64, fitImage, imageSize } from "./image-files.js";
+import { runSh } from "./jsonl-tail.js";
+
+/**
+ * Bytes of a picture file on another machine (`~/` is that machine's home):
+ * base64 over `sh`, between markers so login-shell chatter is ignored.
+ */
+async function fetchRemotePicture(path, machine) {
+  const res = await runSh(
+    'case "$1" in "~/"*) set -- "$HOME/${1#??}" ;; esac; printf "@@"; base64 < "$1" | tr -d "\\n"; printf "@@"',
+    [path],
+    machine
+  );
+  const data = res?.code === 0 ? /@@([A-Za-z0-9+/=]+)@@/.exec(res.stdout)?.[1] : null;
+  if (!data) throw new Error("picture not fetched");
+  return decodeBase64(data);
+}
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
@@ -2119,7 +2136,7 @@ export default class AgentChat extends View {
       }
       return;
     }
-    if (block.type === "assistant" || block.type === "notice") return;
+    if (block.type === "assistant" || block.type === "notice" || block.type === "picture") return;
     if (this.expanded.has(block.ekey)) this.expanded.delete(block.ekey);
     else this.expanded.add(block.ekey);
     cx.notify();
@@ -2139,6 +2156,8 @@ export default class AgentChat extends View {
         ? block.tools.map((x) => [x.title, x.detail].filter(Boolean).join("\n")).join("\n\n")
         : block?.type === "tool"
         ? [block.title, block.detail].filter(Boolean).join("\n")
+        : block?.type === "picture"
+        ? ""
         : block?.text;
     if (!text) return;
     this.copy(text, block.ekey, cx);
@@ -2874,6 +2893,8 @@ export default class AgentChat extends View {
           .when(copied, (el) => el.child(copiedNote()))
       );
     }
+
+    if (block.type === "picture") return column(this.renderPicture(block, t));
 
     // Errors, warnings, interruptions, model switches: distinct from assistant prose.
     if (block.type === "notice") {
@@ -3691,6 +3712,54 @@ export default class AgentChat extends View {
               .text_color(t.dim)
               .child(img.src)
           )
+      );
+  }
+
+  /**
+   * A picture a tool returned (omp's blob folder, Antigravity's media folder).
+   * The host only loads images from its own data folder, so the file is copied
+   * there once and measured from its header; until then nothing shows.
+   * @param {{text: string, path: string, machine?: string}} block `text` is the
+   *   cached file name, `path` the source file (`~/` means the agent machine's home)
+   * @param {any} t theme
+   */
+  renderPicture(block, t) {
+    this._pictures ??= new Map();
+    let pic = this._pictures.get(block.text);
+    if (!pic) {
+      pic = { status: "loading" };
+      this._pictures.set(block.text, pic);
+      const dir = `${home()}/.config/herdr-app/data/agent-chat`;
+      const load = block.machine
+        ? fetchRemotePicture(block.path, block.machine)
+        : fsp.readFile(block.path.startsWith("~/") ? `${home()}/${block.path.slice(2)}` : block.path);
+      load
+        .then(async (bytes) => {
+          const size = imageSize(bytes);
+          if (!size) throw new Error("unknown image format");
+          await fsp.mkdir(dir, { recursive: true });
+          await fsp.writeFile(`${dir}/${block.text}`, bytes);
+          this._pictures.set(block.text, { status: "ready", size });
+        })
+        .catch(() => this._pictures.set(block.text, { status: "missing" }))
+        .then(() => this._cx?.notify());
+    }
+    if (pic.status === "loading") return div();
+    if (pic.status === "missing") {
+      return div().py(6).text_size(12).text_color(t.dim).child("Image is no longer available");
+    }
+    const { width, height } = fitImage(pic.size, Math.max(200, Math.min(COLUMN, this._feedWidth > 0 ? this._feedWidth : COLUMN) - 48));
+    return h_flex()
+      .w_full()
+      .py(8)
+      .child(
+        div()
+          .flex_none()
+          .rounded(8)
+          .overflow_hidden()
+          .border_1()
+          .border_color(withAlpha(t.border, "80"))
+          .child(image(`data/agent-chat/${block.text}`).w(width).h(height).flex_none())
       );
   }
 
